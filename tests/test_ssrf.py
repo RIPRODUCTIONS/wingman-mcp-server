@@ -10,6 +10,7 @@ fetched, and a public redirect that must still be followed. A guard that refused
 everything would pass the refusals alone.
 """
 
+import asyncio
 import http.server
 import ipaddress
 import socket
@@ -48,15 +49,23 @@ class FakeNet:
 
     dns:   host name -> one answer (list of IPs) or a list of answers, one per lookup
     pages: Host header, as sent -> handler(request) -> Response
+    down:  address -> the connect error raised when it is dialled (httpx.ConnectTimeout for a
+           silent one, httpx.ConnectError for a refusal)
+    hold:  a silent address keeps the caller waiting for the whole connect timeout it was given,
+           as a dropped SYN does on the real wire
     """
 
-    def __init__(self, dns=None, pages=None):
+    def __init__(self, dns=None, pages=None, down=None, hold=False):
         self.dns = {k: [v] if v and isinstance(v[0], str) else list(v) for k, v in (dns or {}).items()}
         self.pages = pages or {}
-        self.lookups = []
+        self.down = down or {}
+        self.hold = hold
+        self.lookups = []  # the name exactly as the resolver is handed it
+        self.attempts = []  # (address dialled, connect timeout it was given), failed ones included
         self.connected = []  # (host the socket goes to, Host header, TLS server name)
 
     def getaddrinfo(self, host, port, *args, **kwargs):
+        host = host.encode("idna").decode("ascii")  # what socket.getaddrinfo does with a str host
         self.lookups.append(host)
         answers = self.dns.get(host)
         if answers is not None:
@@ -68,7 +77,13 @@ class FakeNet:
         # Numeric hosts (including 127.1 and 2130706433) go to the real resolver; names never do.
         return _real_getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_NUMERICHOST)
 
-    def answer(self, request):
+    async def answer(self, request):
+        connect = (request.extensions.get("timeout") or {}).get("connect")
+        self.attempts.append((request.url.host, connect))
+        if request.url.host in self.down:
+            if self.hold:
+                await asyncio.sleep(connect)
+            raise self.down[request.url.host]("no answer from " + request.url.host)
         host_header = request.headers["host"]
         self.connected.append((request.url.host, host_header, request.extensions.get("sni_hostname")))
         handler = self.pages.get(host_header) or _page("REACHED " + host_header)
@@ -76,7 +91,7 @@ class FakeNet:
 
     def __enter__(self):
         async def on_the_wire(_transport, request):
-            return self.answer(request)
+            return await self.answer(request)
 
         self._patches = [
             mock.patch("socket.getaddrinfo", self.getaddrinfo),
@@ -136,6 +151,10 @@ class AddressLiterals(unittest.IsolatedAsyncioTestCase):
         "[::ffff:127.0.0.1]", "[::ffff:10.0.0.1]",   # IPv4 inside IPv6
         "[64:ff9b::7f00:1]", "[64:ff9b::a9fe:a9fe]",   # NAT64 of 127.0.0.1 and of 169.254.169.254
         "[2002:7f00:1::]", "[2001:0:4136:e378:8000:63bf:3fff:fdd2]",   # 6to4, Teredo
+        "[::7f00:1]", "[::a9fe:a9fe]",   # IPv4-compatible (::/96) of 127.0.0.1 and 169.254.169.254
+        "[::ffff:0:7f00:1]", "[::ffff:0:a9fe:a9fe]",   # IPv4-translated (::ffff:0:0:0/96) of the same
+        "[fec0::1]", "[5f00::1]", "[100:0:0:1::1]", "[64:ff9b:1::7f00:1]",   # site-local, SRv6, dummy, local NAT64
+        "192.88.99.1", "[2001:20::1]",   # 6to4 relay anycast, ORCHIDv2
     )
     PUBLIC = ("93.184.216.34", "1.1.1.1", "[2606:4700:4700::1111]", "[64:ff9b::101:101]")
 
@@ -205,6 +224,121 @@ class HostNames(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(net.connected, [("93.184.216.34", "rebind.example", None)])
 
 
+class InternationalNames(unittest.IsolatedAsyncioTestCase):
+    async def test_an_idna_name_is_looked_up_and_verified_under_its_ascii_form(self):
+        """xn--fa-hia.de is faß.de, a different domain from fass.de (what the older IDNA rules make of ß).
+
+        FakeNet.getaddrinfo re-encodes a str host the way the real resolver does, so a lookup of the
+        Unicode form shows up in net.lookups as fass.de.
+        """
+        for name, fetch in FETCHERS.items():
+            for spelling in ("xn--fa-hia.de", "faß.de"):
+                with self.subTest(fetcher=name, spelling=spelling):
+                    with FakeNet(
+                        dns={"xn--fa-hia.de": ["144.76.59.138"], "fass.de": ["78.46.121.40"]},
+                        pages={"xn--fa-hia.de": _page("SHARP S")},
+                    ) as net:
+                        result = await fetch(f"https://{spelling}/")
+                    self.assertEqual(_title(result), "SHARP S")
+                    self.assertEqual(net.lookups, ["xn--fa-hia.de"])
+                    self.assertEqual(
+                        net.connected, [("144.76.59.138", "xn--fa-hia.de", "xn--fa-hia.de")]
+                    )
+
+
+class ConnectFallback(unittest.IsolatedAsyncioTestCase):
+    """The address that was checked first may be unreachable, or silent. The next one must still be tried."""
+
+    PAIR = ("93.184.216.34", "1.1.1.1")
+
+    async def test_a_silent_address_does_not_stop_the_next_one_being_tried(self):
+        for name, fetch in FETCHERS.items():
+            with self.subTest(name):
+                with FakeNet(
+                    dns={"flaky.example": self.PAIR},
+                    pages={"flaky.example": _page("SECOND")},
+                    down={self.PAIR[0]: httpx.ConnectTimeout},
+                ) as net:
+                    result = await fetch("http://flaky.example/")
+                self.assertEqual(_title(result), "SECOND")
+                self.assertEqual([a for a, _ in net.attempts], list(self.PAIR))
+                self.assertEqual(net.connected, [("1.1.1.1", "flaky.example", None)])
+
+    async def test_a_refused_address_does_not_stop_the_next_one_being_tried(self):
+        for name, fetch in FETCHERS.items():
+            with self.subTest(name):
+                with FakeNet(
+                    dns={"flaky.example": self.PAIR},
+                    pages={"flaky.example": _page("SECOND")},
+                    down={self.PAIR[0]: httpx.ConnectError},
+                ) as net:
+                    result = await fetch("http://flaky.example/")
+                self.assertEqual(_title(result), "SECOND")
+                self.assertEqual([a for a, _ in net.attempts], list(self.PAIR))
+
+    async def test_a_silent_address_cannot_use_the_whole_connect_timeout_while_others_wait(self):
+        """The services pass timeout=20.0. A first address may hold the connect for 5 s, the last gets the rest."""
+        for name, fetch in FETCHERS.items():
+            with self.subTest(name):
+                with FakeNet(
+                    dns={"flaky.example": self.PAIR},
+                    down={self.PAIR[0]: httpx.ConnectTimeout},
+                ) as net:
+                    await fetch("http://flaky.example/")
+                first, last = net.attempts[0][1], net.attempts[-1][1]
+                self.assertLessEqual(first, 5.0)
+                self.assertGreater(first, 0)
+                self.assertGreater(last, 15.0)
+                self.assertLessEqual(last, 20.0)
+
+    async def test_a_single_address_keeps_the_callers_whole_connect_timeout(self):
+        for name, fetch in FETCHERS.items():
+            with self.subTest(name):
+                with FakeNet(dns={"solo.example": ["93.184.216.34"]}) as net:
+                    await fetch("http://solo.example/")
+                self.assertGreater(net.attempts[0][1], 15.0)
+
+    async def test_every_address_silent_is_the_same_timeout_the_caller_always_got(self):
+        for name, fetch in FETCHERS.items():
+            with self.subTest(name):
+                with FakeNet(
+                    dns={"dead.example": self.PAIR}, down={a: httpx.ConnectTimeout for a in self.PAIR}
+                ) as net, self.assertRaises(RuntimeError) as caught:
+                    await fetch("http://dead.example/")
+                self.assertIn("timed out", str(caught.exception))
+                self.assertEqual([a for a, _ in net.attempts], list(self.PAIR))
+
+    async def test_all_attempts_together_stay_inside_the_callers_connect_timeout(self):
+        """Silent addresses each wait out their budget. Four of them must not add up to more than the caller's."""
+        from services import netguard
+
+        addresses = ["93.184.216.34", "1.1.1.1", "8.8.8.8", "9.9.9.9"]
+        request = httpx.Request(
+            "GET", "http://dead.example/", extensions={"timeout": {"connect": 0.12, "read": 1.0, "write": 1.0, "pool": 1.0}}
+        )
+        with mock.patch.object(netguard, "_ATTEMPT_SECONDS", 0.05), FakeNet(
+            dns={"dead.example": addresses}, down={a: httpx.ConnectTimeout for a in addresses}, hold=True
+        ) as net, self.assertRaises(httpx.ConnectTimeout):
+            await netguard.PublicOnlyTransport().handle_async_request(request)
+        budgets = [budget for _, budget in net.attempts]
+        self.assertLessEqual(max(budgets), 0.05)
+        self.assertLessEqual(sum(budgets), 0.12 + 1e-6)  # each wait lasted its whole budget, so this is the time spent
+
+    async def test_ipv4_is_tried_before_ipv6(self):
+        """A broken IPv6 route is the usual silent address. Trying IPv4 first means nobody waits for it."""
+        v6, v4 = "2606:4700:4700::1111", "93.184.216.34"
+        for name, fetch in FETCHERS.items():
+            with self.subTest(name, case="both work"):
+                with FakeNet(dns={"dual.example": [v6, v4]}) as net:
+                    await fetch("http://dual.example/")
+                self.assertEqual([a for a, _ in net.attempts], [v4])
+            with self.subTest(name, case="IPv4 down"):
+                with FakeNet(dns={"dual.example": [v6, v4]}, down={v4: httpx.ConnectError}) as net:
+                    await fetch("http://dual.example/")
+                self.assertEqual([a for a, _ in net.attempts], [v4, v6])
+                self.assertEqual(net.connected[0][0], v6)
+
+
 class Redirects(unittest.IsolatedAsyncioTestCase):
     def net(self, location):
         return FakeNet(
@@ -263,8 +397,18 @@ class AddressTable(unittest.TestCase):
     def test_classification(self):
         from services import netguard
 
-        blocked = ["::ffff:7f00:1", "64:ff9b::a00:1", "2001:db8::1", "fc00::1", "198.51.100.1", "240.0.0.1"]
-        public = ["8.8.8.8", "2001:4860:4860::8888", "64:ff9b::808:808"]
+        blocked = [
+            "::ffff:7f00:1", "64:ff9b::a00:1", "2001:db8::1", "fc00::1", "198.51.100.1", "240.0.0.1",
+            # IPv4-compatible and IPv4-translated: the IPv4 address inside is not judged, the range is refused
+            "::7f00:1", "::a9fe:a9fe", "::808:808", "::ffff:0:7f00:1", "::ffff:0:808:808",
+            "fec0::1", "feff::1", "5f00::1", "100:0:0:1::1", "64:ff9b:1::1", "3fff::1",
+            "192.88.99.1", "192.88.99.255", "2001:20::1", "2001:2f:ffff::1",
+        ]
+        public = [
+            "8.8.8.8", "2001:4860:4860::8888", "64:ff9b::808:808", "2606:4700:4700::1111",
+            # special-purpose ranges IANA marks globally reachable (anycast services): left to ipaddress.is_global
+            "192.31.196.1", "192.52.193.1", "192.175.48.1", "2001:1::1", "2001:3::1", "2001:4:112::1", "2620:4f:8000::1",
+        ]
         for text in blocked:
             with self.subTest(blocked=text):
                 self.assertTrue(netguard.is_blocked(ipaddress.ip_address(text)))
