@@ -1,0 +1,88 @@
+"""Keeps scrape and seo-audit on the public internet.
+
+Both endpoints fetch a URL the caller chose. Left alone that makes the server a
+proxy into whatever it can reach and the caller cannot: loopback services, the
+cloud metadata address, the LAN.
+
+PublicOnlyTransport is the one place that is enforced. httpx calls a transport
+once per request, redirect hops included, and the transport resolves the host
+itself, refuses any answer that is not a public address, and connects to the
+address it checked. It does not hand the name back to the resolver, so a DNS
+record that changes between the check and the connect cannot swap in a private
+address. The Host header and the TLS server name stay the original host name, so
+virtual hosting and certificate checks behave as before.
+"""
+import asyncio
+import ipaddress
+import socket
+
+import httpx
+
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+# Listed on top of ipaddress.is_global so the answer does not change with the Python version.
+_BLOCKED = tuple(
+    ipaddress.ip_network(n)
+    for n in (
+        "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+        "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15",
+        "224.0.0.0/4", "240.0.0.0/4",
+        "::/128", "::1/128", "100::/64", "2001::/32", "2002::/16",
+        "fc00::/7", "fe80::/10", "ff00::/8",
+    )
+)
+
+
+def is_blocked(ip) -> bool:
+    """True unless ip is a public unicast address."""
+    if ip.version == 6:
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip in _NAT64:  # an IPv4 address behind a NAT64 gateway: judge the IPv4 address
+            ip = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    return not ip.is_global or ip.is_multicast or any(ip in net for net in _BLOCKED)
+
+
+async def _resolve_public(host: str, port: int) -> list[str]:
+    """Every address host resolves to, or ValueError if any of them is not public."""
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as e:
+        raise httpx.ConnectError(f"cannot resolve {host}: {e}") from e
+    addresses: list[str] = []
+    for *_, sockaddr in infos:
+        address = sockaddr[0]
+        if is_blocked(ipaddress.ip_address(address.split("%")[0])):
+            raise ValueError("Refusing to fetch a URL that resolves to a non-public address")
+        if address not in addresses:
+            addresses.append(address)
+    return addresses
+
+
+class PublicOnlyTransport(httpx.AsyncBaseTransport):
+    def __init__(self) -> None:
+        self._inner = httpx.AsyncHTTPTransport()
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        url = request.url
+        addresses = await _resolve_public(url.host, url.port or (443 if url.scheme == "https" else 80))
+        extensions = dict(request.extensions)
+        if url.scheme == "https":
+            extensions["sni_hostname"] = url.host  # certificate is checked against the name, not the IP
+        error: httpx.ConnectError | None = None
+        for address in addresses:  # the first may be unreachable (IPv6 on a host without it)
+            pinned = httpx.Request(
+                request.method,
+                url.copy_with(host=address),
+                headers=request.headers,  # keeps the original Host header
+                stream=request.stream,
+                extensions=extensions,
+            )
+            try:
+                return await self._inner.handle_async_request(pinned)
+            except httpx.ConnectError as e:
+                error = e
+        raise error or httpx.ConnectError(f"no address for {url.host}")
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()

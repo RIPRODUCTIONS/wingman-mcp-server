@@ -14,6 +14,8 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
+from .netguard import PublicOnlyTransport
+
 _HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (compatible; x402-MCP-Scraper/1.0; +https://x402.org)"
@@ -59,6 +61,7 @@ async def scrape(url: str, extract_fields: list[str] | None = None) -> dict[str,
             follow_redirects=True,
             timeout=20.0,
             headers=_HEADERS,
+            transport=PublicOnlyTransport(),
         ) as client:
             resp = await client.get(url)
     except httpx.ConnectError as e:
