@@ -1,0 +1,30 @@
+name: test
+
+# Locks the published tool prices and the USDC contracts. No server, no wallet, no secrets.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+      - name: Install what config.py imports
+        run: pip install python-dotenv==1.2.4
+      - name: Prices and contracts
+        run: python -m unittest discover -s tests -v
