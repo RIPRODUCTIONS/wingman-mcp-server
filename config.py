@@ -27,8 +27,17 @@ USDC_ADDRESSES = {
 # ---------------------------------------------------------------------------
 # Payment
 # ---------------------------------------------------------------------------
-# Set to "false" to skip payment verification (dev/test mode)
-REQUIRE_PAYMENT: bool = os.environ.get("REQUIRE_PAYMENT", "false").lower() == "true"
+# Payment is required unless it is switched off on purpose. Unset, empty and any
+# value that is not a plain "no" all mean required, so a typo cannot open the gate.
+# Only the testnet may run free: any other NETWORK with the gate off refuses to start.
+_OFF_VALUES = ("false", "0", "no", "off")
+REQUIRE_PAYMENT: bool = os.environ.get("REQUIRE_PAYMENT", "true").strip().lower() not in _OFF_VALUES
+
+if not REQUIRE_PAYMENT and NETWORK != "base-sepolia":
+    raise RuntimeError(
+        f"REQUIRE_PAYMENT is off but NETWORK={NETWORK!r}: only base-sepolia (testnet) may serve calls "
+        "for free. Set REQUIRE_PAYMENT=true, or NETWORK=base-sepolia for a free test server."
+    )
 
 # Our receive address — overridden by WALLET_ADDRESS env var after wallet init
 WALLET_ADDRESS: str = os.environ.get("WALLET_ADDRESS", "")

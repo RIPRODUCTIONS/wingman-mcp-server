@@ -9,8 +9,9 @@ services:
       - PORT=8402
       # base-sepolia = testnet, no real money. Set to "base" for real USDC.
       - NETWORK=${NETWORK:-base-sepolia}
-      # "true" makes every /api/* call pay via x402 before it runs.
-      - REQUIRE_PAYMENT=${REQUIRE_PAYMENT:-false}
+      # Every /api/* call pays via x402 before it runs. Set "false" for a free test
+      # server; that is only allowed with NETWORK=base-sepolia, anything else refuses to start.
+      - REQUIRE_PAYMENT=${REQUIRE_PAYMENT:-true}
       # Optional: chat and image endpoints need these backends reachable.
       - OLLAMA_URL=${OLLAMA_URL:-http://host.docker.internal:11434}
       - COMFYUI_URL=${COMFYUI_URL:-http://host.docker.internal:8188}
