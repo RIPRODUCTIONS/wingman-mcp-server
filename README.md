@@ -67,9 +67,11 @@ docker compose up -d
 curl http://localhost:8402/health
 ```
 
-It starts on testnet (`NETWORK=base-sepolia`) with payments off (`REQUIRE_PAYMENT=false`). Set `NETWORK=base` and
-`REQUIRE_PAYMENT=true` to take real USDC. The SEO audit, scrape and content endpoints work on their own; chat and
-image generation also need Ollama (`OLLAMA_URL`) and ComfyUI (`COMFYUI_URL`).
+It starts on testnet (`NETWORK=base-sepolia`) with payments on (`REQUIRE_PAYMENT=true`), so every `/api/*` call must
+carry an x402 payment. Set `REQUIRE_PAYMENT=false` for a free test server; that is allowed only on the testnet, and a
+server on `NETWORK=base` refuses to start with payments off. Set `NETWORK=base` to take real USDC. The SEO audit,
+scrape and content endpoints work on their own; chat and image generation also need Ollama (`OLLAMA_URL`) and
+ComfyUI (`COMFYUI_URL`).
 
 Without Docker:
 

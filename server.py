@@ -1,7 +1,7 @@
 """
 x402 MCP Server — AI compute services for USDC on Base L2.
 
-Endpoints (all POST, require payment when REQUIRE_PAYMENT=true):
+Endpoints (all POST, require payment unless REQUIRE_PAYMENT=false on the testnet):
   /api/generate-image    $0.10 — Flux Schnell via ComfyUI
   /api/chat              $0.002 — LLM via Ollama/LiteLLM
   /api/scrape            $0.03  — web scraping + extraction
