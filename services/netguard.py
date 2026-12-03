@@ -12,6 +12,14 @@ record that changes between the check and the connect cannot swap in a private
 address. The Host header and the TLS server name stay the original host name, so
 virtual hosting and certificate checks behave as before.
 
+Every host gets a connection pool of its own. httpcore keys its pool by the address it
+connects to, not by the TLS server name, so with one shared pool a redirect from a.example
+to b.example (both behind the same address, as on any CDN or shared host) would reuse the
+connection that was verified for a.example: b.example would get no handshake of its own, no
+server name and no certificate check. With a pool per host name an idle connection can only be
+reused by a request to the same name, so each hop is resolved, pinned and verified for the
+name it asks for.
+
 The host is looked up, and sent as the TLS server name, in its ASCII (IDNA) form.
 httpx's url.host is the Unicode form, and the resolver would re-encode that with
 the older IDNA rules, which turn ß into ss: xn--fa-hia.de would be looked up as
@@ -43,6 +51,10 @@ _BLOCKED = tuple(
         "fc00::/7", "fe80::/10", "ff00::/8",
     )
 )
+
+# Redirects a caller's client may follow. Each hop is a fresh lookup, a fresh connect and a pool of
+# its own, so the chain is bounded here rather than left to httpx's default of 20.
+MAX_REDIRECTS = 10
 
 # While other checked addresses are still untried, one silent address (a broken IPv6 route drops
 # packets) may hold the connect for this long. The caller's own connect timeout bounds the total.
@@ -79,12 +91,22 @@ async def _resolve_public(host: str, port: int) -> list[str]:
 
 class PublicOnlyTransport(httpx.AsyncBaseTransport):
     def __init__(self) -> None:
-        self._inner = httpx.AsyncHTTPTransport()
+        # One pool per (scheme, host name, port), made on first use. A pool never serves another
+        # host name, so a connection verified for one name cannot carry a request for another.
+        self._pools: dict[tuple[str, str, int], httpx.AsyncHTTPTransport] = {}
+
+    def _pool(self, scheme: str, host: str, port: int) -> httpx.AsyncHTTPTransport:
+        key = (scheme, host.lower(), port)
+        if key not in self._pools:
+            self._pools[key] = httpx.AsyncHTTPTransport()
+        return self._pools[key]
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         url = request.url
         host = url.raw_host.decode("ascii")  # the IDNA form; url.host is the Unicode form
-        addresses = await _resolve_public(host, url.port or (443 if url.scheme == "https" else 80))
+        port = url.port or (443 if url.scheme == "https" else 80)
+        addresses = await _resolve_public(host, port)
+        pool = self._pool(url.scheme, host, port)
         addresses.sort(key=lambda a: ":" in a)  # IPv4 first (stable): a dead IPv6 route costs nothing
         extensions = dict(request.extensions)
         if url.scheme == "https":
@@ -107,10 +129,12 @@ class PublicOnlyTransport(httpx.AsyncBaseTransport):
                 extensions={**extensions, "timeout": {**timeouts, "connect": budget}},
             )
             try:
-                return await self._inner.handle_async_request(pinned)
+                return await pool.handle_async_request(pinned)
             except (httpx.ConnectError, httpx.ConnectTimeout) as e:
                 error = e
         raise error or httpx.ConnectError(f"no address for {host}")
 
     async def aclose(self) -> None:
-        await self._inner.aclose()
+        pools, self._pools = list(self._pools.values()), {}
+        for pool in pools:
+            await pool.aclose()

@@ -18,6 +18,7 @@ import threading
 import unittest
 from unittest import mock
 
+import httpcore
 import httpx
 
 from services import scraper, seo
@@ -389,6 +390,254 @@ class Redirects(unittest.IsolatedAsyncioTestCase):
                     net.connected,
                     [("93.184.216.34", "public.example", None), ("1.1.1.1", "other.example", None)],
                 )
+
+
+def _serialize(response):
+    """An httpx.Response as the bytes an HTTP/1.1 server puts on the wire."""
+    lines = [f"HTTP/1.1 {response.status_code} {response.reason_phrase}".encode()]
+    headers = list(response.headers.raw)
+    if not any(k.lower() == b"content-length" for k, _ in headers):
+        headers.append((b"content-length", str(len(response.content)).encode()))
+    lines += [k + b": " + v for k, v in headers]
+    return b"\r\n".join(lines) + b"\r\n\r\n" + response.content
+
+
+class _WireStream(httpcore.AsyncNetworkStream):
+    """One connection. The fake server answers every request written to it, keep-alive, by Host header."""
+
+    def __init__(self, wire, connection, address, server_name=None):
+        self.wire, self.connection, self.address, self.server_name = wire, connection, address, server_name
+        self._written = self._unread = b""
+
+    async def write(self, buffer, timeout=None):
+        self._written += buffer  # h11 writes the head and then an empty end-of-message
+        if b"\r\n\r\n" not in self._written:
+            return
+        head, self._written = self._written.split(b"\r\n\r\n", 1)  # requests here are bodiless GETs
+        request_line, *header_lines = head.decode("latin-1").split("\r\n")
+        method, target, _ = request_line.split(" ")
+        headers = dict(line.split(": ", 1) for line in header_lines)
+        host_header = {k.lower(): v for k, v in headers.items()}["host"]
+        self.wire.served.append((self.connection, self.address, self.server_name, host_header))
+        scheme = "http" if self.server_name is None else "https"
+        request = httpx.Request(method, f"{scheme}://{host_header}{target}", headers=headers)
+        handler = self.wire.pages.get(host_header) or _page("REACHED " + host_header)
+        self._unread += _serialize(handler(request))
+
+    async def read(self, max_bytes, timeout=None):
+        chunk, self._unread = self._unread[:max_bytes], self._unread[max_bytes:]
+        return chunk
+
+    async def aclose(self):
+        self.wire.closed.add(self.connection)
+
+    async def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        self.wire.handshakes.append((self.address, server_hostname))
+        valid_for = self.wire.certs.get(self.address)  # no entry: a certificate for any name
+        if valid_for is not None and server_hostname not in valid_for:
+            raise httpcore.ConnectError(
+                f"[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: Hostname mismatch, "
+                f"certificate is not valid for '{server_hostname}'"
+            )
+        return _WireStream(self.wire, self.connection, self.address, server_name=server_hostname)
+
+    def get_extra_info(self, info):
+        return None
+
+
+class _WireBackend(httpcore.AsyncNetworkBackend):
+    def __init__(self, wire):
+        self.wire = wire
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        self.wire.dialled.append((host, port))
+        return _WireStream(self.wire, len(self.wire.dialled), host)
+
+    async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        raise NotImplementedError
+
+    async def sleep(self, seconds):
+        await asyncio.sleep(seconds)
+
+
+class FakeWire(FakeNet):
+    """DNS, and the network below httpx's own connection pool, which is left real.
+
+    FakeNet replaces AsyncHTTPTransport.handle_async_request, so a request never reaches httpcore's
+    pool and nothing that depends on how the pool keeps connections can show up. FakeWire fakes only
+    the network backend httpcore opens connections with, so the pool, its keep-alive reuse and the
+    TLS server name it hands to start_tls are the real ones.
+
+    certs:     address -> the host names its certificate is valid for (start_tls raises for any other
+               name, as a failed certificate check does); an address with no entry accepts any name
+    dialled:   (address, port) of every TCP connection opened
+    handshakes: (address, TLS server name) of every start_tls
+    served:    (connection number, address, TLS server name of that connection, Host header) of every
+               request answered; a connection that carries a request for a name it was not opened and
+               verified for shows up here with the two names different
+    closed:    the connection numbers that were closed
+    """
+
+    def __init__(self, dns=None, pages=None, certs=None):
+        super().__init__(dns=dns, pages=pages)
+        self.certs = certs or {}
+        self.dialled, self.handshakes, self.served, self.closed = [], [], [], set()
+
+    def __enter__(self):
+        backend, original = _WireBackend(self), httpcore.AsyncConnectionPool.__init__
+
+        def with_the_fake_network(pool, *args, **kwargs):
+            original(pool, *args, **{**kwargs, "network_backend": backend})
+
+        self._patches = [
+            mock.patch("socket.getaddrinfo", self.getaddrinfo),
+            mock.patch.object(httpcore.AsyncConnectionPool, "__init__", with_the_fake_network),
+        ]
+        for p in self._patches:
+            p.start()
+        return self
+
+
+def _hopper(hosts, last):
+    """Page for every name in hosts: /n redirects to the next name, round and round, until /last."""
+
+    def page(request):
+        n = int(request.url.path.strip("/") or 0)
+        if n >= last:
+            return _page("END")(request)
+        return _redirect(f"https://{hosts[(n + 1) % len(hosts)]}/{n + 1}")(request)
+
+    return page
+
+
+class RedirectsThroughTheRealPool(unittest.IsolatedAsyncioTestCase):
+    """A hop to another host name is fetched over a connection of its own, verified for that name.
+
+    httpcore keeps idle connections by the address they were opened to. Two names behind one address
+    (a CDN, a shared host) therefore share a connection unless the transport keeps them apart: the
+    second name would get no handshake, no server name and no certificate check.
+    FakeNet cannot see this and Redirects.net() puts the second name on another address, which is
+    why every test there passed on a head that had the defect.
+    """
+
+    SHARED = "93.184.216.34"  # a.example and b.example are both served from here
+
+    def wire(self, certs=None, **pages):
+        s = self.SHARED
+        return FakeWire(
+            dns={
+                "a.example": [s], "b.example": [s], "c.example": ["1.1.1.1"],
+                "own.example": ["9.9.9.9"], "internal.example": ["10.0.0.5"],
+                "mixed.example": [s, "10.0.0.5"],
+            },
+            pages={"a.example": _redirect("https://b.example/"), "b.example": _page("B"), **pages},
+            certs=certs,
+        )
+
+    async def test_a_redirect_to_another_name_at_the_same_address_is_verified_under_its_own_name(self):
+        s = self.SHARED
+        for name, fetch in FETCHERS.items():
+            with self.subTest(name):
+                with self.wire() as wire:
+                    result = await fetch("https://a.example/")
+                self.assertEqual(_title(result), "B")
+                self.assertEqual(wire.handshakes, [(s, "a.example"), (s, "b.example")])
+                self.assertEqual(
+                    [(address, server_name, host) for _, address, server_name, host in wire.served],
+                    [(s, "a.example", "a.example"), (s, "b.example", "b.example")],
+                )
+                self.assertEqual(len({connection for connection, *_ in wire.served}), 2)
+
+    async def test_a_redirect_to_a_name_the_certificate_does_not_cover_is_refused(self):
+        """The same server, same address, certificate for a.example only: b.example must not be served."""
+        s = self.SHARED
+        cases = {
+            "same address as the first host": ({s: {"a.example"}}, {}),
+            "an address of its own (control: never depended on the pool)": (
+                {s: {"a.example"}, "9.9.9.9": {"other.example"}},
+                {"a.example": _redirect("https://own.example/"), "own.example": _page("OWN")},
+            ),
+        }
+        for label, (certs, pages) in cases.items():
+            for name, fetch in FETCHERS.items():
+                with self.subTest(label, fetcher=name):
+                    with self.wire(certs=certs, **pages) as wire, self.assertRaises(RuntimeError) as caught:
+                        await fetch("https://a.example/")
+                    self.assertIn("CERTIFICATE_VERIFY_FAILED", str(caught.exception))
+                    self.assertEqual([host for *_, host in wire.served], ["a.example"])
+
+    async def test_a_redirect_within_one_host_still_reuses_its_connection(self):
+        """Control: keeping hosts apart must not cost the keep-alive a host's own redirects use."""
+        def page(request):
+            return _redirect("/next")(request) if request.url.path == "/" else _page("NEXT")(request)
+
+        for name, fetch in FETCHERS.items():
+            with self.subTest(name):
+                with self.wire(**{"a.example": page}) as wire:
+                    result = await fetch("https://a.example/")
+                self.assertEqual(_title(result), "NEXT")
+                self.assertEqual(wire.handshakes, [(self.SHARED, "a.example")])
+                self.assertEqual({connection for connection, *_ in wire.served}, {1})
+                self.assertEqual(len(wire.served), 2)
+
+    async def test_a_redirect_to_a_private_address_is_refused_while_the_first_connection_is_open(self):
+        """A control that passes on fa2a316 too: the guard already ran on every hop. This keeps it so through the real pool."""
+        s = self.SHARED
+        targets = (
+            "http://127.0.0.1:8080/admin", "http://169.254.169.254/latest/meta-data/", "http://[::1]/",
+            "http://[::ffff:10.0.0.1]/", "https://internal.example/", "https://mixed.example/",
+        )
+        for location in targets:
+            for name, fetch in FETCHERS.items():
+                with self.subTest(location, fetcher=name):
+                    with self.wire(**{"a.example": _redirect(location)}) as wire, self.assertRaises(ValueError):
+                        await fetch("https://a.example/")
+                    self.assertEqual(wire.dialled, [(s, 443)])  # only the first host was ever dialled
+                    self.assertEqual([host for *_, host in wire.served], ["a.example"])
+
+    async def test_a_private_address_is_refused_on_a_later_hop_too(self):
+        """Also a control: passes on fa2a316, where both hops share one connection."""
+        s = self.SHARED
+        for name, fetch in FETCHERS.items():
+            with self.subTest(name):
+                with self.wire(**{"b.example": _redirect("http://10.0.0.5/")}) as wire, self.assertRaises(ValueError):
+                    await fetch("https://a.example/")  # a.example -> b.example (same address) -> 10.0.0.5
+                self.assertEqual({address for address, _ in wire.dialled}, {s})  # 10.0.0.5 was never dialled
+                self.assertEqual([host for *_, host in wire.served], ["a.example", "b.example"])
+
+    async def test_a_chain_inside_the_cap_is_followed(self):
+        hosts = ("a.example", "b.example", "c.example")
+        for name, fetch in FETCHERS.items():
+            with self.subTest(name):
+                with self.wire(**{h: _hopper(hosts, 5) for h in hosts}) as wire:
+                    result = await fetch("https://a.example/0")
+                self.assertEqual(_title(result), "END")
+                self.assertEqual(len(wire.served), 6)  # the request and five redirects
+
+    async def test_a_redirect_loop_is_cut_off_at_the_cap(self):
+        """At most 10 redirects are followed, then the same RuntimeError the callers map to 503.
+
+        Left to httpx's default a loop ran 20 hops and raised httpx.TooManyRedirects, which neither
+        service caught, so it came back as a 500 with a stack trace in the log.
+        """
+        for hosts in (("a.example",), ("a.example", "b.example", "c.example")):
+            for name, fetch in FETCHERS.items():
+                with self.subTest(hosts=len(hosts), fetcher=name):
+                    pages = {h: _hopper(hosts, 10**6) for h in hosts}
+                    with self.wire(**pages) as wire, self.assertRaises(Exception) as caught:
+                        await fetch("https://a.example/0")
+                    self.assertLessEqual(len(wire.served), 10 + 1)  # the request and ten redirects
+                    self.assertGreater(len(wire.served), 5)  # a cap, not a refusal to follow any
+                    self.assertIsInstance(caught.exception, RuntimeError)
+                    self.assertIn("redirects", str(caught.exception))
+
+    async def test_closing_the_client_closes_every_connection_it_opened(self):
+        """A control on the per-host pools: each has to be closed, not only the last one made."""
+        for name, fetch in FETCHERS.items():
+            with self.subTest(name):
+                with self.wire() as wire:
+                    await fetch("https://a.example/")
+                self.assertEqual(wire.closed, set(range(1, len(wire.dialled) + 1)))
 
 
 class AddressTable(unittest.TestCase):
