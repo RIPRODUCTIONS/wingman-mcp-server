@@ -14,6 +14,8 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
+from .netguard import MAX_REDIRECTS, PublicOnlyTransport
+
 _HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (compatible; x402-MCP-Scraper/1.0; +https://x402.org)"
@@ -57,12 +59,16 @@ async def scrape(url: str, extract_fields: list[str] | None = None) -> dict[str,
     try:
         async with httpx.AsyncClient(
             follow_redirects=True,
+            max_redirects=MAX_REDIRECTS,
             timeout=20.0,
             headers=_HEADERS,
+            transport=PublicOnlyTransport(),
         ) as client:
             resp = await client.get(url)
     except httpx.ConnectError as e:
         raise RuntimeError(f"Could not connect to {url}: {e}")
+    except httpx.TooManyRedirects:
+        raise RuntimeError(f"Too many redirects fetching {url}")
     except httpx.TimeoutException:
         raise RuntimeError(f"Request to {url} timed out")
 
