@@ -128,16 +128,18 @@ class FirstCall(unittest.TestCase):
 
     def test_a_payment_refused_at_settlement_may_be_signed_again(self):
         self.fetches(return_value=dict(PAGE))
-        self.facilitator.settle_answer = SettleResponse(
-            success=False, error_reason="insufficient_funds", error_message="wallet 0xSECRET", transaction="", network=SEPOLIA)
-        response, _ = self.paid_scrape()
-        body = response.json()
-        self.assertEqual((response.status_code, body["error_code"]), (402, "settlement_failed"))
-        self.assertEqual(body["reason"], "insufficient_funds")
-        self.assertIn("newly signed payment", body["next_step"])
-        self.assertNotIn("Example Domain", response.text)
-        sent = response.text + base64.b64decode(response.headers["PAYMENT-RESPONSE"]).decode()
-        self.assertNotIn("SECRET", sent)
+        for reason in ("insufficient_funds", "invalid_exact_evm_insufficient_balance", "invalid_exact_evm_payload_signature"):
+            with self.subTest(reason), self.assertLogs("mcp_server.payments", "WARNING"):
+                self.facilitator.settle_answer = SettleResponse(
+                    success=False, error_reason=reason, error_message="wallet 0xSECRET", transaction="", network=SEPOLIA)
+                response, _ = self.paid_scrape()
+                body = response.json()
+                self.assertEqual((response.status_code, body["error_code"]), (402, "settlement_failed"))
+                self.assertEqual(body["reason"], reason)
+                self.assertIn("newly signed payment", body["next_step"])
+                self.assertNotIn("Example Domain", response.text)
+                sent = response.text + base64.b64decode(response.headers["PAYMENT-RESPONSE"]).decode()
+                self.assertNotIn("SECRET", sent)
 
     def test_an_unclear_settlement_never_asks_for_a_second_payment(self):
         self.fetches(return_value=dict(PAGE))

@@ -98,7 +98,13 @@ def _reason_code(reason: str | None) -> str:
 
 
 # Reasons that mean the payment was turned down before anything was sent to the chain.
-_REFUSED_REASONS = {"insufficient_funds", "insufficient_balance", "network_mismatch", "unsupported_scheme"}
+_REFUSED_REASONS = {
+    "insufficient_funds",
+    "insufficient_balance",
+    "invalid_exact_evm_insufficient_balance",  # what x402.org answers for an empty wallet
+    "network_mismatch",
+    "unsupported_scheme",
+}
 
 
 def _refused_outright(result: SettleResponse) -> bool:
