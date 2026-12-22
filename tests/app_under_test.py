@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from x402.schemas import SettleResponse, SupportedKind, SupportedResponse, VerifyResponse
 
 ROOT = Path(__file__).resolve().parent.parent
+NOWHERE = "http://127.0.0.1:9"  # a closed port: a developer's own ComfyUI or Ollama must never get a test's job
 PAY_TO = "0x0000000000000000000000000000000000000001"
 
 
@@ -21,7 +22,8 @@ class StubFacilitator:
     def __init__(self, networks=("eip155:84532",)):
         self.networks = networks
         self.reachable = True
-        self.settles = True
+        self.verify_answer = None  # a VerifyResponse, or an exception to raise, in place of "valid"
+        self.settle_answer = None  # a SettleResponse, or an exception to raise, in place of "settled"
         self.supported_calls = 0
         self.verified = []
         self.settled = []
@@ -35,13 +37,17 @@ class StubFacilitator:
 
     async def verify(self, payload, requirements):
         self.verified.append(requirements)
+        if isinstance(self.verify_answer, Exception):
+            raise self.verify_answer
+        if self.verify_answer:
+            return self.verify_answer
         return VerifyResponse(is_valid=True, payer=payload.payload["authorization"]["from"])
 
     async def settle(self, payload, requirements):
-        if not self.settles:
-            return SettleResponse(
-                success=False, error_reason="insufficient_funds", transaction="", network=requirements.network
-            )
+        if isinstance(self.settle_answer, Exception):
+            raise self.settle_answer
+        if self.settle_answer:
+            return self.settle_answer
         self.settled.append(requirements)
         return SettleResponse(success=True, transaction="0xabc", network=requirements.network)
 
@@ -69,6 +75,9 @@ def start(test_case, facilitator, **settings):
         DB_PATH=str(Path(scratch.name) / "requests.db"),
         WALLET_ADDRESS=PAY_TO,
         WALLET_PRIVATE_KEY="0x01",
+        COMFYUI_URL=NOWHERE,
+        OLLAMA_URL=NOWHERE,
+        LITELLM_URL=NOWHERE,
         **settings,
     )
     patcher = mock.patch.dict(os.environ, env, clear=True)

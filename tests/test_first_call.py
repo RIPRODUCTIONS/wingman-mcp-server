@@ -4,17 +4,23 @@ The payment is signed by the real x402 client with a throwaway key. Only the
 facilitator (the service that checks and settles it) is a stub.
 """
 
+import asyncio
 import base64
+import http.server
 import json
 import sys
+import threading
 import unittest
 from unittest import mock
 
+import httpx
 from eth_account import Account
 from fastapi.testclient import TestClient
 from x402 import x402ClientSync
+from x402.http import HTTPFacilitatorClient
 from x402.http.utils import decode_payment_required_header, encode_payment_signature_header
 from x402.mechanisms.evm.exact import register_exact_evm_client
+from x402.schemas import SettleResponse, VerifyResponse
 
 import config
 from app_under_test import PAY_TO, StubFacilitator, start
@@ -26,6 +32,9 @@ UNITS = {  # config.PRICES in USDC units (6 decimals)
     "/api/seo-audit": "50000",
     "/api/generate-content": "10000",
 }
+SEPOLIA = "eip155:84532"
+TX = "0x" + "ab" * 32
+GOOD = {"url": "https://example.com"}
 PAGE = {"url": "https://example.com/", "title": "Example Domain"}
 
 
@@ -112,14 +121,141 @@ class FirstCall(unittest.TestCase):
         self.assertEqual(len(self.facilitator.verified), 3)  # control: each one did carry a good payment
         self.assertEqual(self.facilitator.settled, [])
 
-    def test_a_payment_that_does_not_settle_withholds_the_result(self):
+    def paid_scrape(self, headers=None):
+        """One paid call. Returns the response and the payment header it carried."""
+        headers = headers or self.pay(self.client.post("/api/scrape", json={}))
+        return self.client.post("/api/scrape", json=GOOD, headers=headers), headers
+
+    def test_a_payment_refused_at_settlement_may_be_signed_again(self):
         self.fetches(return_value=dict(PAGE))
-        self.facilitator.settles = False
-        headers = self.pay(self.client.post("/api/scrape", json={}))
-        response = self.client.post("/api/scrape", json={"url": "https://example.com"}, headers=headers)
-        self.assertEqual(response.status_code, 402)
-        self.assertEqual(response.json()["error_code"], "settlement_failed")
+        self.facilitator.settle_answer = SettleResponse(
+            success=False, error_reason="insufficient_funds", error_message="wallet 0xSECRET", transaction="", network=SEPOLIA)
+        response, _ = self.paid_scrape()
+        body = response.json()
+        self.assertEqual((response.status_code, body["error_code"]), (402, "settlement_failed"))
+        self.assertEqual(body["reason"], "insufficient_funds")
+        self.assertIn("newly signed payment", body["next_step"])
         self.assertNotIn("Example Domain", response.text)
+        sent = response.text + base64.b64decode(response.headers["PAYMENT-RESPONSE"]).decode()
+        self.assertNotIn("SECRET", sent)
+
+    def test_an_unclear_settlement_never_asks_for_a_second_payment(self):
+        self.fetches(return_value=dict(PAGE))
+        answers = {
+            "timeout": httpx.ReadTimeout(""),
+            "network": httpx.ConnectError("db.internal:5432"),
+            "malformed": ValueError("Facilitator settle failed (500): db.internal:5432"),
+            "sent, then failed": SettleResponse(
+                success=False, error_reason="insufficient_funds", transaction=TX, network=SEPOLIA),
+            "nonce used": SettleResponse(
+                success=False, error_reason="nonce_already_used", transaction="", network=SEPOLIA),
+            "unfamiliar reason": SettleResponse(
+                success=False, error_reason="db.internal:5432 broke", transaction="", network=SEPOLIA),
+        }
+        for name, answer in answers.items():
+            with self.subTest(name), self.assertLogs("mcp_server.payments", "WARNING"):
+                self.facilitator.settle_answer = answer
+                response, _ = self.paid_scrape()
+                body = response.json()
+                self.assertEqual((response.status_code, body["error_code"]), (502, "settlement_unknown"))
+                self.assertIn("Do not sign a new payment", body["next_step"])
+                self.assertIn("SAME PAYMENT-SIGNATURE", body["next_step"])
+                self.assertNotIn("PAYMENT-REQUIRED", response.headers)  # a client would sign this
+                self.assertNotIn("db.internal", response.text)
+                self.assertNotIn("Example Domain", response.text)
+                self.assertEqual(body.get("transaction"), TX if name == "sent, then failed" else None)
+
+    def test_retrying_an_unclear_payment_that_never_landed_settles_it_once(self):
+        self.fetches(return_value=dict(PAGE))
+        self.facilitator.settle_answer = httpx.ReadTimeout("")
+        with self.assertLogs("mcp_server.payments", "ERROR"):
+            _, headers = self.paid_scrape()
+        self.facilitator.settle_answer = None
+        response, _ = self.paid_scrape(headers)
+        self.assertEqual((response.status_code, response.json()["title"]), (200, "Example Domain"))
+        self.assertEqual(len(self.facilitator.settled), 1)
+
+    def test_retrying_an_unclear_payment_that_did_land_is_not_told_to_sign_again(self):
+        fetch = self.fetches(return_value=dict(PAGE))
+        self.facilitator.settle_answer = httpx.ReadTimeout("")
+        with self.assertLogs("mcp_server.payments", "ERROR"):
+            _, headers = self.paid_scrape()
+        refusals = [
+            VerifyResponse(is_valid=False, invalid_reason="nonce_already_used"),
+            VerifyResponse(is_valid=False, invalid_reason="insufficient_funds"),
+            httpx.ReadTimeout(""),
+        ]
+        for refusal in refusals:
+            with self.subTest(refusal=refusal), self.assertLogs("mcp_server.payments", "WARNING"):
+                self.facilitator.verify_answer = refusal
+                response, _ = self.paid_scrape(headers)
+                self.assertEqual((response.status_code, response.json()["error_code"]), (502, "settlement_unknown"))
+        self.facilitator.verify_answer = None  # valid again, then refused at settlement: still not "sign again"
+        self.facilitator.settle_answer = SettleResponse(
+            success=False, error_reason="insufficient_funds", transaction="", network=SEPOLIA)
+        response, _ = self.paid_scrape(headers)
+        self.assertEqual(response.json()["error_code"], "settlement_unknown")
+        self.assertEqual(fetch.await_count, 2)
+
+    def test_a_refused_payment_says_why_and_does_not_run_the_call(self):
+        fetch = self.fetches(return_value=dict(PAGE))
+        cases = {"insufficient_funds": "insufficient_funds", "db.internal said no": "unspecified"}
+        for reason, shown in cases.items():
+            with self.subTest(reason), self.assertLogs("mcp_server.payments", "WARNING"):
+                self.facilitator.verify_answer = VerifyResponse(is_valid=False, invalid_reason=reason)
+                response, _ = self.paid_scrape()
+                body = response.json()
+                self.assertEqual((response.status_code, body["error_code"]), (402, "payment_rejected"))
+                self.assertEqual(body["reason"], shown)
+                required = base64.b64decode(response.headers["PAYMENT-REQUIRED"]).decode()
+                self.assertEqual(json.loads(required)["accepts"][0]["amount"], "30000")
+                self.assertNotIn("db.internal", response.text + required)
+        fetch.assert_not_awaited()
+
+    def test_an_unreadable_payment_is_refused_in_json(self):
+        v1 = base64.b64encode(json.dumps({"x402Version": 1, "scheme": "exact", "network": "base", "payload": {}}).encode())
+        for header in ("not base64!", v1.decode()):
+            with self.subTest(header=header):
+                response = self.client.post("/api/scrape", json=GOOD, headers={"PAYMENT-SIGNATURE": header})
+                self.assertEqual((response.status_code, response.json()["reason"]), (402, "unreadable_payment"))
+                self.assertIn("PAYMENT-REQUIRED", response.headers)
+
+    def test_a_check_that_fails_is_a_503_and_charges_nothing(self):
+        fetch = self.fetches(return_value=dict(PAGE))
+        self.facilitator.verify_answer = ValueError("Facilitator verify failed (500): db.internal:5432")
+        with self.assertLogs("mcp_server.payments", "ERROR"):
+            response, _ = self.paid_scrape()
+        self.assertEqual((response.status_code, response.json()["error_code"]), (503, "payments_unavailable"))
+        self.assertIn("Retry-After", response.headers)
+        self.assertNotIn("db.internal", response.text)
+        fetch.assert_not_awaited()
+
+    def test_stats_count_only_payments_that_settled(self):
+        self.fetches(return_value=dict(PAGE))
+        self.paid_scrape()
+        with self.assertLogs("mcp_server.payments", "WARNING"):
+            for answer in (httpx.ReadTimeout(""), SettleResponse(
+                    success=False, error_reason="insufficient_funds", transaction="", network=SEPOLIA)):
+                self.facilitator.settle_answer = answer
+                self.paid_scrape()
+        self.facilitator.settle_answer = None
+        self.fetches(side_effect=RuntimeError("timed out"))
+        self.paid_scrape()
+        stats = self.client.get("/stats").json()
+        self.assertEqual(stats["total_requests"], 4)
+        self.assertEqual((stats["paid_requests"], stats["total_revenue_usd"]), (1, 0.03))
+        self.assertEqual([r["status_code"] for r in stats["recent_requests"]], [503, 402, 502, 200])
+
+    def test_a_browser_gets_the_same_402_as_an_agent(self):
+        response = self.client.post("/api/scrape", json={}, headers={"Accept": "text/html", "User-Agent": "Mozilla/5.0"})
+        self.assertEqual(response.status_code, 402)
+        self.assertEqual(response.json()["error_code"], "payment_required")
+        self.assertIn("PAYMENT-REQUIRED", response.headers)
+        self.assertLess(len(response.content), 2_000)
+
+    def test_every_post_route_is_behind_the_gate(self):
+        posts = {r.path for r in self.server.app.routes if "POST" in (getattr(r, "methods", None) or ())}
+        self.assertEqual(posts, set(self.server.PAID_ROUTES))
 
     def test_a_payment_signed_for_a_cheaper_route_is_refused(self):
         fetch = self.fetches(return_value=dict(PAGE))
@@ -180,6 +316,45 @@ class FirstCall(unittest.TestCase):
 
 
 class FacilitatorTrouble(unittest.TestCase):
+    def test_settling_is_given_longer_than_connecting(self):
+        """The real client against a facilitator that takes longer to settle than the connect limit allows."""
+        class Slow(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                threading.Event().wait(0.6)
+                body = json.dumps({"success": True, "transaction": TX, "network": SEPOLIA}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        slow = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+        slow.handle_error = lambda *_: None  # the control hangs up on it
+        self.addCleanup(slow.server_close)
+        threading.Thread(target=slow.serve_forever, daemon=True).start()
+        self.addCleanup(slow.shutdown)
+        start(self, StubFacilitator(), FACILITATOR_URL=f"http://127.0.0.1:{slow.server_port}")
+        payments = sys.modules["mcp_server.payments"]
+        self.assertGreaterEqual(payments.SETTLE_TIMEOUT_S, 30)
+
+        async def settle(limit):
+            with mock.patch.object(payments, "CONNECT_TIMEOUT_S", 0.3), \
+                    mock.patch.object(payments, "SETTLE_TIMEOUT_S", limit), \
+                    mock.patch.object(payments, "HTTPFacilitatorClient", HTTPFacilitatorClient):
+                client = payments.PaymentGate(PAY_TO)._server._facilitator_clients[0]
+            async with client:
+                try:
+                    return await client._settle_http(2, {}, {})
+                finally:
+                    await client._http_client.aclose()
+
+        self.assertTrue(asyncio.run(settle(5)).success)
+        with self.assertRaises(httpx.ReadTimeout):  # control: the limit is the one being used
+            asyncio.run(settle(0.2))
+
     def test_unreachable_keeps_the_gate_shut_and_recovers(self):
         facilitator = StubFacilitator()
         facilitator.reachable = False

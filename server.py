@@ -31,7 +31,7 @@ from pydantic import BaseModel, Field
 
 from . import config
 from . import db
-from .payments import PAID_ROUTES, PaymentGate, network_id, paid_path, payer_and_amount
+from .payments import PAID_ROUTES, PaymentGate, network_id, paid_path, record
 from .wallet import load_address
 from .services import image_gen, llm as llm_service, scraper, seo, content as content_service
 
@@ -220,7 +220,6 @@ async def stats():
 @app.post("/api/generate-image")
 async def api_generate_image(body: ImageGenRequest, request: Request):
     t0 = time.monotonic()
-    payer, amount_usd = payer_and_amount(request)
 
     try:
         png_bytes = await image_gen.generate_image(
@@ -231,16 +230,16 @@ async def api_generate_image(body: ImageGenRequest, request: Request):
         )
     except RuntimeError as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("image_gen", 503, payer, amount_usd, ms, str(e))
+        record(request, "image_gen", 503, ms, str(e))
         return JSONResponse({"error": str(e), "service": "ComfyUI"}, status_code=503)
     except Exception as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("image_gen", 500, payer, amount_usd, ms, str(e))
+        record(request, "image_gen", 500, ms, str(e))
         log.exception("image_gen unexpected error")
         return JSONResponse({"error": "Internal error"}, status_code=500)
 
     ms = int((time.monotonic() - t0) * 1000)
-    db.log_request("image_gen", 200, payer, amount_usd, ms)
+    record(request, "image_gen", 200, ms)
 
     encoded = base64.b64encode(png_bytes).decode()
     return JSONResponse({
@@ -256,7 +255,6 @@ async def api_generate_image(body: ImageGenRequest, request: Request):
 @app.post("/api/chat")
 async def api_chat(body: ChatRequest, request: Request):
     t0 = time.monotonic()
-    payer, amount_usd = payer_and_amount(request)
 
     try:
         result = await llm_service.chat(
@@ -266,16 +264,16 @@ async def api_chat(body: ChatRequest, request: Request):
         )
     except RuntimeError as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("chat", 503, payer, amount_usd, ms, str(e))
+        record(request, "chat", 503, ms, str(e))
         return JSONResponse({"error": str(e), "service": "Ollama/LiteLLM"}, status_code=503)
     except Exception as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("chat", 500, payer, amount_usd, ms, str(e))
+        record(request, "chat", 500, ms, str(e))
         log.exception("chat unexpected error")
         return JSONResponse({"error": "Internal error"}, status_code=500)
 
     ms = int((time.monotonic() - t0) * 1000)
-    db.log_request("chat", 200, payer, amount_usd, ms)
+    record(request, "chat", 200, ms)
     result["duration_ms"] = ms
     return JSONResponse(result)
 
@@ -283,7 +281,6 @@ async def api_chat(body: ChatRequest, request: Request):
 @app.post("/api/scrape")
 async def api_scrape(body: ScrapeRequest, request: Request):
     t0 = time.monotonic()
-    payer, amount_usd = payer_and_amount(request)
 
     try:
         result = await scraper.scrape(
@@ -292,20 +289,20 @@ async def api_scrape(body: ScrapeRequest, request: Request):
         )
     except ValueError as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("scrape", 400, payer, amount_usd, ms, str(e))
+        record(request, "scrape", 400, ms, str(e))
         return JSONResponse({"error": str(e)}, status_code=400)
     except RuntimeError as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("scrape", 503, payer, amount_usd, ms, str(e))
+        record(request, "scrape", 503, ms, str(e))
         return JSONResponse({"error": str(e)}, status_code=503)
     except Exception as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("scrape", 500, payer, amount_usd, ms, str(e))
+        record(request, "scrape", 500, ms, str(e))
         log.exception("scrape unexpected error")
         return JSONResponse({"error": "Internal error"}, status_code=500)
 
     ms = int((time.monotonic() - t0) * 1000)
-    db.log_request("scrape", 200, payer, amount_usd, ms)
+    record(request, "scrape", 200, ms)
     result["duration_ms"] = ms
     return JSONResponse(result)
 
@@ -313,26 +310,25 @@ async def api_scrape(body: ScrapeRequest, request: Request):
 @app.post("/api/seo-audit")
 async def api_seo_audit(body: SEOAuditRequest, request: Request):
     t0 = time.monotonic()
-    payer, amount_usd = payer_and_amount(request)
 
     try:
         result = await seo.audit(url=body.url)
     except ValueError as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("seo_audit", 400, payer, amount_usd, ms, str(e))
+        record(request, "seo_audit", 400, ms, str(e))
         return JSONResponse({"error": str(e)}, status_code=400)
     except RuntimeError as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("seo_audit", 503, payer, amount_usd, ms, str(e))
+        record(request, "seo_audit", 503, ms, str(e))
         return JSONResponse({"error": str(e)}, status_code=503)
     except Exception as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("seo_audit", 500, payer, amount_usd, ms, str(e))
+        record(request, "seo_audit", 500, ms, str(e))
         log.exception("seo_audit unexpected error")
         return JSONResponse({"error": "Internal error"}, status_code=500)
 
     ms = int((time.monotonic() - t0) * 1000)
-    db.log_request("seo_audit", 200, payer, amount_usd, ms)
+    record(request, "seo_audit", 200, ms)
     result["duration_ms"] = ms
     return JSONResponse(result)
 
@@ -340,7 +336,6 @@ async def api_seo_audit(body: SEOAuditRequest, request: Request):
 @app.post("/api/generate-content")
 async def api_generate_content(body: ContentRequest, request: Request):
     t0 = time.monotonic()
-    payer, amount_usd = payer_and_amount(request)
 
     try:
         result = await content_service.generate(
@@ -351,19 +346,19 @@ async def api_generate_content(body: ContentRequest, request: Request):
         )
     except ValueError as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("content_gen", 400, payer, amount_usd, ms, str(e))
+        record(request, "content_gen", 400, ms, str(e))
         return JSONResponse({"error": str(e)}, status_code=400)
     except RuntimeError as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("content_gen", 503, payer, amount_usd, ms, str(e))
+        record(request, "content_gen", 503, ms, str(e))
         return JSONResponse({"error": str(e), "service": "Ollama/LiteLLM"}, status_code=503)
     except Exception as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("content_gen", 500, payer, amount_usd, ms, str(e))
+        record(request, "content_gen", 500, ms, str(e))
         log.exception("content_gen unexpected error")
         return JSONResponse({"error": "Internal error"}, status_code=500)
 
     ms = int((time.monotonic() - t0) * 1000)
-    db.log_request("content_gen", 200, payer, amount_usd, ms)
+    record(request, "content_gen", 200, ms)
     result["duration_ms"] = ms
     return JSONResponse(result)

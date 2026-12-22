@@ -6,19 +6,17 @@ Pay-per-call AI services on Base L2 (USDC). No accounts, no subscriptions — ag
 
 ## Pay per call with x402 (no account, no API key)
 
-Hosted at `agent.wingmanprotocol.com` (the self-hosted server below does not serve these `/v1/*` routes). Three live web verbs answer an unpaid request with HTTP 402 and accept an x402 v2 payment in USDC on Base. Prices are the ones served today by [`/.well-known/x402`](https://agent.wingmanprotocol.com/.well-known/x402) (`pay_per_call`); that document is the source of truth if they change.
+Hosted at `agent.wingmanprotocol.com` (the self-hosted server below does not serve these `/v1/*` routes). `web_read` answers an unpaid request with HTTP 402 and accepts an x402 v2 payment in USDC on Base. The price is the one served today by [`/.well-known/x402`](https://agent.wingmanprotocol.com/.well-known/x402) (`pay_per_call`); that document is the source of truth if it changes.
 
 | Endpoint | Price per call | Body |
 |---|---|---|
-| `POST https://agent.wingmanprotocol.com/v1/web_search` | $0.007 | `{"query": "...", "count": 8}` |
 | `POST https://agent.wingmanprotocol.com/v1/web_read` | $0.002 | `{"url": "https://..."}` |
-| `POST https://agent.wingmanprotocol.com/v1/research` | $0.05 | `{"query": "...", "max_pages": 3}` |
 
 1. **POST** the request with no payment.
 2. **Read the 402.** The `PAYMENT-REQUIRED` response header (base64 JSON) carries the price, asset, network and `payTo`.
 3. **Retry** the same request with a signed EIP-3009 authorization in the `PAYMENT-SIGNATURE` header. Any x402 v2 client does steps 2 and 3 for you.
 
-Links: [`/.well-known/x402`](https://agent.wingmanprotocol.com/.well-known/x402) · [x402scan listing](https://www.x402scan.com/server/095bda9f-cd94-4930-866e-fc2c270e3717) · MCP endpoint `https://agent.wingmanprotocol.com/mcp` (the same verbs are the `web_search`, `web_read` and `research` tools)
+Links: [`/.well-known/x402`](https://agent.wingmanprotocol.com/.well-known/x402) · [x402scan listing](https://www.x402scan.com/server/095bda9f-cd94-4930-866e-fc2c270e3717) · MCP endpoint `https://agent.wingmanprotocol.com/mcp` (the same verb is the `web_read` tool)
 
 ## Services
 
@@ -77,7 +75,9 @@ With payments on, the same calls answer 402 until they carry a payment:
 | Status | `error_code` | What to do |
 |---|---|---|
 | 402 | `payment_required` | Sign one of the `accepts` in the `PAYMENT-REQUIRED` header and send the call again |
-| 402 | `settlement_failed` | The result is withheld; check `PAYMENT-RESPONSE`, then sign a new payment |
+| 402 | `payment_rejected` | The call did not run; `reason` says why. Sign a new payment unless an earlier call with this one answered `settlement_unknown` |
+| 402 | `settlement_failed` | The payment was refused and the result is withheld. Fix `reason`, then sign a new payment |
+| 502 | `settlement_unknown` | The payment may have been taken. Check the chain, or send the same `PAYMENT-SIGNATURE` again; do not sign a new one yet |
 | 422 | `invalid_request` | Change what `error` names; `example_body` is a body that works |
 | 503 | `payments_unavailable` | Wait for `Retry-After`. On your own copy, check that `FACILITATOR_URL` supports your `NETWORK` |
 
@@ -87,7 +87,7 @@ All endpoints accept x402 payments in USDC on Base L2. The `/.well-known/x402` e
 
 - **Network:** Base (eip155:8453)
 - **Currency:** USDC
-- **Facilitator:** x402.org
+- **Facilitator:** x402.org by default, which serves testnets only
 
 ## Self-Hosted
 
@@ -103,8 +103,9 @@ curl http://localhost:8402/health
 
 It starts on testnet (`NETWORK=base-sepolia`) with payments on (`REQUIRE_PAYMENT=true`), so every `/api/*` call must
 carry an x402 payment. Set `REQUIRE_PAYMENT=false` for a free test server; that is allowed only on the testnet, and a
-server on `NETWORK=base` refuses to start with payments off. Set `NETWORK=base` to take real USDC. The SEO audit,
-scrape and content endpoints work on their own; chat and image generation also need Ollama (`OLLAMA_URL`) and
+server on `NETWORK=base` refuses to start with payments off. To take real USDC, set `NETWORK=base` and point
+`FACILITATOR_URL` at an x402 v2 facilitator that supports Base (`eip155:8453`) and needs no API key, because this
+server sends none; with the default, paid calls on Base answer 503. The SEO audit, scrape and content endpoints work on their own; chat and image generation also need Ollama (`OLLAMA_URL`) and
 ComfyUI (`COMFYUI_URL`).
 
 Without Docker:
