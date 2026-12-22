@@ -15,6 +15,7 @@ from typing import Any, Awaitable, Callable, NamedTuple
 
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
+from starlette._utils import get_route_path
 from x402 import x402ResourceServer
 from x402.http import FacilitatorConfig, HTTPFacilitatorClient
 from x402.http.middleware.fastapi import payment_middleware
@@ -63,6 +64,16 @@ def network_id() -> str:
     return CAIP2.get(config.NETWORK, config.NETWORK)
 
 
+def paid_path(request: Request) -> str | None:
+    """The PAID_ROUTES key this request will be routed to, or None.
+
+    Uses the router's own path function. request.url.path still carries the prefix of a server
+    run with --root-path, so comparing that let unpaid calls through.
+    """
+    path = get_route_path(request.scope)
+    return path if request.method == "POST" and path in PAID_ROUTES else None
+
+
 def _unpaid_body(path: str) -> Callable[[Any], HTTPResponseBody]:
     route = PAID_ROUTES[path]
     body = {
@@ -91,19 +102,17 @@ def _settlement_failed_body(_context: Any, failure: Any) -> HTTPResponseBody:
     )
 
 
-def _route_configs(pay_to: str) -> dict[str, RouteConfig]:
-    return {
-        f"POST {path}": RouteConfig(
-            accepts=PaymentOption(
-                scheme=SCHEME, pay_to=pay_to, price=config.PRICES[route.service], network=network_id()
-            ),
-            description=route.description,
-            mime_type="application/json",
-            unpaid_response_body=_unpaid_body(path),
-            settlement_failed_response_body=_settlement_failed_body,
-        )
-        for path, route in PAID_ROUTES.items()
-    }
+def _route_config(path: str, pay_to: str) -> RouteConfig:
+    route = PAID_ROUTES[path]
+    return RouteConfig(
+        accepts=PaymentOption(
+            scheme=SCHEME, pay_to=pay_to, price=config.PRICES[route.service], network=network_id()
+        ),
+        description=route.description,
+        mime_type="application/json",
+        unpaid_response_body=_unpaid_body(path),
+        settlement_failed_response_body=_settlement_failed_body,
+    )
 
 
 class PaymentGate:
@@ -116,10 +125,13 @@ class PaymentGate:
             )
         self._server = x402ResourceServer(facilitator)
         self._server.register(network_id(), ExactEvmServerScheme())
+        # One middleware per route, each charging for whatever it is handed: paid_path has already
+        # picked the route, so x402 must not match the URL a second time and disagree.
         # The facilitator is contacted by _connect, off the event loop, so it is not synced here.
-        self._middleware = payment_middleware(
-            _route_configs(pay_to), self._server, sync_facilitator_on_start=False
-        )
+        self._middleware = {
+            path: payment_middleware(_route_config(path, pay_to), self._server, sync_facilitator_on_start=False)
+            for path in PAID_ROUTES
+        }
         self._lock = asyncio.Lock()
         self._ready = False
         self._problem = ""
@@ -149,7 +161,7 @@ class PaymentGate:
             return self._problem
 
     async def __call__(
-        self, request: Request, call_next: Callable[[Request], Awaitable[Response]]
+        self, path: str, request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
         problem = await self._connect()
         if problem:
@@ -162,7 +174,7 @@ class PaymentGate:
                 status_code=503,
                 headers={"Retry-After": str(RETRY_AFTER_S)},
             )
-        return await self._middleware(request, call_next)
+        return await self._middleware[path](request, call_next)
 
 
 def payer_and_amount(request: Request) -> tuple[str | None, float | None]:

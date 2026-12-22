@@ -31,7 +31,7 @@ from pydantic import BaseModel, Field
 
 from . import config
 from . import db
-from .payments import PAID_ROUTES, PaymentGate, network_id, payer_and_amount
+from .payments import PAID_ROUTES, PaymentGate, network_id, paid_path, payer_and_amount
 from .wallet import load_address
 from .services import image_gen, llm as llm_service, scraper, seo, content as content_service
 
@@ -75,7 +75,8 @@ app = FastAPI(
 @app.middleware("http")
 async def payment_router(request: Request, call_next):
     """Send paid routes through the x402 gate."""
-    if not config.REQUIRE_PAYMENT or request.url.path not in PAID_ROUTES:
+    path = paid_path(request)
+    if not config.REQUIRE_PAYMENT or path is None:
         return await call_next(request)
 
     # Built once, on the first paid call: the wallet address is loaded at startup.
@@ -83,7 +84,7 @@ async def payment_router(request: Request, call_next):
     if gate is None:
         config.WALLET_ADDRESS = config.WALLET_ADDRESS or load_address()
         gate = app.state.payment_gate = PaymentGate(pay_to=config.WALLET_ADDRESS)
-    return await gate(request, call_next)
+    return await gate(path, request, call_next)
 
 
 # Added after the gate so it wraps it: a browser can then read the 402 and its headers.
@@ -107,9 +108,9 @@ async def invalid_request(request: Request, exc: RequestValidationError):
         "error_code": "invalid_request",
         "detail": jsonable_encoder(exc.errors()),
     }
-    route = PAID_ROUTES.get(request.url.path)
-    if route:
-        body["example_body"] = route.example
+    path = paid_path(request)
+    if path:
+        body["example_body"] = PAID_ROUTES[path].example
     return JSONResponse(body, status_code=422)
 
 

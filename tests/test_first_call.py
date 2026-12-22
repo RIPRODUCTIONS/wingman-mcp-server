@@ -11,6 +11,7 @@ import unittest
 from unittest import mock
 
 from eth_account import Account
+from fastapi.testclient import TestClient
 from x402 import x402ClientSync
 from x402.http.utils import decode_payment_required_header, encode_payment_signature_header
 from x402.mechanisms.evm.exact import register_exact_evm_client
@@ -57,6 +58,20 @@ class FirstCall(unittest.TestCase):
                 self.assertEqual(accepts["network"], "eip155:84532")
                 self.assertEqual(accepts["asset"].lower(), config.USDC_ADDRESSES["base-sepolia"].lower())
                 self.assertEqual(accepts["payTo"], PAY_TO)
+
+    def test_a_path_prefix_does_not_open_the_gate(self):
+        """uvicorn --root-path /mcp: the router drops the prefix, so the gate must too."""
+        fetch = self.fetches(return_value=dict(PAGE))
+        behind_prefix = TestClient(self.server.app, root_path="/mcp")
+        for path, units in UNITS.items():
+            with self.subTest(path=path):
+                response = behind_prefix.post("/mcp" + path, json={"url": "https://example.com"})
+                self.assertEqual(response.status_code, 402)
+                required = json.loads(base64.b64decode(response.headers["PAYMENT-REQUIRED"]))
+                self.assertEqual(required["accepts"][0]["amount"], units)
+        fetch.assert_not_awaited()
+        with mock.patch.object(self.server.config, "REQUIRE_PAYMENT", False):  # control: the route is reachable
+            self.assertEqual(behind_prefix.post("/mcp/api/scrape", json={"url": "https://a.example"}).status_code, 200)
 
     def test_the_402_body_says_what_to_do_next(self):
         body = self.client.post("/api/seo-audit", json={}).json()

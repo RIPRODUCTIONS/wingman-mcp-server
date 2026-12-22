@@ -72,7 +72,7 @@ curl -X POST http://localhost:8402/api/chat \
   -d '{"messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
-With payments on, the same calls answer 402 until they carry a payment. A call that fails before its result is ready is not charged:
+With payments on, the same calls answer 402 until they carry a payment:
 
 | Status | `error_code` | What to do |
 |---|---|---|
