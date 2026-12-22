@@ -32,20 +32,54 @@ Links: [`/.well-known/x402`](https://agent.wingmanprotocol.com/.well-known/x402)
 
 ## Quick Start
 
-```bash
-# Discovery endpoint
-curl https://wingmanprotocol.com/mcp/.well-known/x402
+### Connect an agent to the hosted server
 
-# Free test (no payment required in test mode)
-curl -X POST https://wingmanprotocol.com/mcp/api/seo-audit \
+The MCP endpoint is `https://agent.wingmanprotocol.com/mcp` (streamable HTTP):
+
+```json
+{"mcpServers": {"wingman": {"type": "http", "url": "https://agent.wingmanprotocol.com/mcp"}}}
+```
+
+A first call that needs no account and no payment:
+
+```bash
+curl -X POST https://agent.wingmanprotocol.com/mcp \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mortgage","arguments":{"home_price":400000,"down_payment":80000,"annual_rate":0.065}}}'
+```
+
+`tools/list` returns the default tools; `discover_tools` searches the rest.
+
+### Call your own copy
+
+Start it free on the testnet, from the folder holding `docker-compose.yml` (see [Self-Hosted](#self-hosted)):
+
+```bash
+REQUIRE_PAYMENT=false docker compose up -d
+
+# Routes, prices and an example body for each
+curl http://localhost:8402/.well-known/x402
+
+# SEO audit
+curl -X POST http://localhost:8402/api/seo-audit \
   -H "Content-Type: application/json" \
   -d '{"url": "https://example.com"}'
 
-# LLM chat
-curl -X POST https://wingmanprotocol.com/mcp/api/chat \
+# LLM chat (needs Ollama)
+curl -X POST http://localhost:8402/api/chat \
   -H "Content-Type: application/json" \
   -d '{"messages": [{"role": "user", "content": "Hello"}]}'
 ```
+
+With payments on, the same calls answer 402 until they carry a payment. A call that fails before its result is ready is not charged:
+
+| Status | `error_code` | What to do |
+|---|---|---|
+| 402 | `payment_required` | Sign one of the `accepts` in the `PAYMENT-REQUIRED` header and send the call again |
+| 402 | `settlement_failed` | The result is withheld; check `PAYMENT-RESPONSE`, then sign a new payment |
+| 422 | `invalid_request` | Change what `error` names; `example_body` is a body that works |
+| 503 | `payments_unavailable` | Wait for `Retry-After`. On your own copy, check that `FACILITATOR_URL` supports your `NETWORK` |
 
 ## x402 Payment
 

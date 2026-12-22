@@ -1,0 +1,202 @@
+"""An agent's first session: discover, call, read the 402, pay, get the result.
+
+The payment is signed by the real x402 client with a throwaway key. Only the
+facilitator (the service that checks and settles it) is a stub.
+"""
+
+import base64
+import json
+import sys
+import unittest
+from unittest import mock
+
+from eth_account import Account
+from x402 import x402ClientSync
+from x402.http.utils import decode_payment_required_header, encode_payment_signature_header
+from x402.mechanisms.evm.exact import register_exact_evm_client
+
+import config
+from app_under_test import PAY_TO, StubFacilitator, start
+
+UNITS = {  # config.PRICES in USDC units (6 decimals)
+    "/api/generate-image": "100000",
+    "/api/chat": "2000",
+    "/api/scrape": "30000",
+    "/api/seo-audit": "50000",
+    "/api/generate-content": "10000",
+}
+PAGE = {"url": "https://example.com/", "title": "Example Domain"}
+
+
+class FirstCall(unittest.TestCase):
+    def setUp(self):
+        self.facilitator = StubFacilitator()
+        self.server, self.client = start(self, self.facilitator)
+        self.buyer = Account.create()
+
+    def fetches(self, **behaviour):
+        """Replace the scraper's outside fetch; the route, validation and gate stay real."""
+        patch = mock.patch.object(self.server.scraper, "scrape", mock.AsyncMock(**behaviour))
+        self.addCleanup(patch.stop)
+        return patch.start()
+
+    def pay(self, unpaid):
+        signer = register_exact_evm_client(x402ClientSync(), self.buyer)
+        required = decode_payment_required_header(unpaid.headers["PAYMENT-REQUIRED"])
+        return {"PAYMENT-SIGNATURE": encode_payment_signature_header(signer.create_payment_payload(required))}
+
+    def test_every_paid_route_asks_its_published_price_in_the_right_token(self):
+        for path, units in UNITS.items():
+            with self.subTest(path=path):
+                response = self.client.post(path, json={})
+                self.assertEqual(response.status_code, 402)
+                required = json.loads(base64.b64decode(response.headers["PAYMENT-REQUIRED"]))
+                self.assertEqual(required["x402Version"], 2)
+                (accepts,) = required["accepts"]
+                self.assertEqual(accepts["amount"], units)
+                self.assertEqual(accepts["network"], "eip155:84532")
+                self.assertEqual(accepts["asset"].lower(), config.USDC_ADDRESSES["base-sepolia"].lower())
+                self.assertEqual(accepts["payTo"], PAY_TO)
+
+    def test_the_402_body_says_what_to_do_next(self):
+        body = self.client.post("/api/seo-audit", json={}).json()
+        self.assertEqual(body["error_code"], "payment_required")
+        self.assertEqual(body["price"], "$0.05")
+        self.assertIn("PAYMENT-SIGNATURE", body["next_step"])
+        self.assertEqual(body["example_body"], {"url": "https://example.com"})
+
+    def test_a_paid_call_returns_the_result_and_settles_once(self):
+        self.fetches(return_value=dict(PAGE))
+        body = {"url": "https://example.com"}
+        response = self.client.post("/api/scrape", json=body, headers=self.pay(self.client.post("/api/scrape", json=body)))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["title"], "Example Domain")
+        self.assertIn("PAYMENT-RESPONSE", response.headers)
+        self.assertEqual([r.amount for r in self.facilitator.settled], ["30000"])
+
+    def test_stats_record_the_payer_and_the_amount(self):
+        self.fetches(return_value=dict(PAGE))
+        unpaid = self.client.post("/api/scrape", json={})
+        self.client.post("/api/scrape", json={"url": "https://example.com"}, headers=self.pay(unpaid))
+        stats = self.client.get("/stats").json()
+        self.assertEqual(stats["paid_requests"], 1)
+        self.assertEqual(stats["total_revenue_usd"], 0.03)
+        self.assertEqual(stats["recent_requests"][0]["payer"], self.buyer.address)
+
+    def test_a_call_that_fails_is_not_charged(self):
+        headers = self.pay(self.client.post("/api/scrape", json={}))
+        cases = [
+            ({"wrong": 1}, {}, 422),
+            ({"url": "ftp://example.com/"}, {"side_effect": ValueError("Only http/https URLs are supported")}, 400),
+            ({"url": "https://example.com"}, {"side_effect": RuntimeError("timed out")}, 503),
+        ]
+        for body, behaviour, status in cases:
+            with self.subTest(status=status):
+                self.fetches(**behaviour)
+                self.assertEqual(self.client.post("/api/scrape", json=body, headers=headers).status_code, status)
+        self.assertEqual(len(self.facilitator.verified), 3)  # control: each one did carry a good payment
+        self.assertEqual(self.facilitator.settled, [])
+
+    def test_a_payment_that_does_not_settle_withholds_the_result(self):
+        self.fetches(return_value=dict(PAGE))
+        self.facilitator.settles = False
+        headers = self.pay(self.client.post("/api/scrape", json={}))
+        response = self.client.post("/api/scrape", json={"url": "https://example.com"}, headers=headers)
+        self.assertEqual(response.status_code, 402)
+        self.assertEqual(response.json()["error_code"], "settlement_failed")
+        self.assertNotIn("Example Domain", response.text)
+
+    def test_a_payment_signed_for_a_cheaper_route_is_refused(self):
+        fetch = self.fetches(return_value=dict(PAGE))
+        headers = self.pay(self.client.post("/api/chat", json={}))
+        response = self.client.post("/api/scrape", json={"url": "https://example.com"}, headers=headers)
+        self.assertEqual(response.status_code, 402)
+        fetch.assert_not_awaited()
+
+    def test_a_bad_body_is_answered_with_what_to_change(self):
+        with mock.patch.object(self.server.config, "REQUIRE_PAYMENT", False):
+            body = self.client.post("/api/seo-audit", json={"link": "https://example.com"}).json()
+        self.assertEqual(body["error_code"], "invalid_request")
+        self.assertIn("url: Field required", body["error"])
+        self.assertEqual(body["example_body"], {"url": "https://example.com"})
+        self.assertEqual(body["detail"][0]["loc"], ["body", "url"])  # FastAPI's own shape is still there
+
+    def test_every_example_body_passes_its_own_validation(self):
+        models = {
+            "/api/generate-image": self.server.ImageGenRequest,
+            "/api/chat": self.server.ChatRequest,
+            "/api/scrape": self.server.ScrapeRequest,
+            "/api/seo-audit": self.server.SEOAuditRequest,
+            "/api/generate-content": self.server.ContentRequest,
+        }
+        routes = self.server.PAID_ROUTES
+        self.assertEqual(set(models), set(routes))
+        for path, model in models.items():
+            with self.subTest(path=path):
+                model(**routes[path].example)
+        scrape_fields = set(routes["/api/scrape"].example["extract_fields"])
+        self.assertLessEqual(scrape_fields, self.server.scraper._ALLOWED_FIELDS)
+        content = sys.modules["mcp_server.services.content"]
+        self.assertIn(routes["/api/generate-content"].example["type"], content._TYPE_CONFIG)
+
+    def test_discovery_points_at_the_server_that_was_asked(self):
+        body = self.client.get("/.well-known/x402").json()
+        self.assertEqual(body["x402_version"], 2)
+        paid = {r["path"]: r for r in body["routes"] if r["path"] in UNITS}
+        self.assertEqual(set(paid), set(UNITS))
+        for path, route in paid.items():
+            self.assertEqual(route["resource"], f"http://testserver{path}")
+
+    def test_a_browser_can_read_the_402_and_its_header(self):
+        origin = {"Origin": "https://agent.example"}
+        response = self.client.post("/api/scrape", json={}, headers=origin)
+        self.assertEqual(response.status_code, 402)
+        self.assertEqual(response.headers["access-control-allow-origin"], "*")
+        self.assertIn("PAYMENT-REQUIRED", response.headers["access-control-expose-headers"])
+        preflight = self.client.options("/api/scrape", headers={
+            **origin, "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type, payment-signature"})
+        self.assertEqual(preflight.status_code, 200)
+
+    def test_the_facilitator_is_asked_once_not_on_every_call(self):
+        for _ in range(3):
+            self.assertEqual(self.client.post("/api/scrape", json={}).status_code, 402)
+        self.assertEqual(self.facilitator.supported_calls, 1)
+
+
+class FacilitatorTrouble(unittest.TestCase):
+    def test_unreachable_keeps_the_gate_shut_and_recovers(self):
+        facilitator = StubFacilitator()
+        facilitator.reachable = False
+        server, client = start(self, facilitator)
+        with self.assertLogs("mcp_server.payments", "ERROR"), \
+                mock.patch.object(server.scraper, "scrape", mock.AsyncMock()) as fetch:
+            response = client.post("/api/scrape", json={"url": "https://example.com"})
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(response.json()["error_code"], "payments_unavailable")
+            self.assertEqual(response.headers["Retry-After"], "15")
+            client.post("/api/scrape", json={})
+            fetch.assert_not_awaited()
+        self.assertEqual(facilitator.supported_calls, 1)  # the second call did not wait on it again
+        facilitator.reachable = True
+        server.app.state.payment_gate._retry_at = 0.0
+        self.assertEqual(client.post("/api/scrape", json={}).status_code, 402)
+
+    def test_a_facilitator_without_this_network_is_named_as_the_problem(self):
+        _, client = start(self, StubFacilitator(networks=("eip155:84532",)), NETWORK="base")
+        with self.assertLogs("mcp_server.payments", "ERROR"):
+            response = client.post("/api/scrape", json={})
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("does not support base (eip155:8453)", response.json()["error"])
+
+    def test_mainnet_with_a_facilitator_that_supports_it_asks_for_mainnet_usdc(self):
+        _, client = start(self, StubFacilitator(networks=("eip155:8453",)), NETWORK="base")
+        response = client.post("/api/scrape", json={})
+        self.assertEqual(response.status_code, 402)
+        (accepts,) = json.loads(base64.b64decode(response.headers["PAYMENT-REQUIRED"]))["accepts"]
+        self.assertEqual(accepts["network"], "eip155:8453")
+        self.assertEqual(accepts["asset"].lower(), config.USDC_ADDRESSES["base"].lower())
+
+
+if __name__ == "__main__":
+    unittest.main()
