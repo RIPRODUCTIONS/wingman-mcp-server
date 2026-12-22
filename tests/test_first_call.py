@@ -199,6 +199,141 @@ class FirstCall(unittest.TestCase):
         self.assertEqual(response.json()["error_code"], "settlement_unknown")
         self.assertEqual(fetch.await_count, 2)
 
+    def assert_never_asks_to_sign_again(self, response):
+        self.assertEqual((response.status_code, response.json()["error_code"]), (502, "settlement_unknown"))
+        self.assertNotIn("PAYMENT-REQUIRED", response.headers)
+
+    def test_a_landed_payment_is_recognised_after_a_restart_and_by_a_second_worker(self):
+        self.fetches(return_value=dict(PAGE))
+        response, headers = self.paid_scrape()
+        self.assertEqual(response.status_code, 200)
+        first_worker = self.client
+        for reason in ("nonce_already_used", "invalid_exact_evm_nonce_already_used", "permit2_invalid_nonce"):
+            with self.subTest(reason):
+                self.facilitator.used_reason = reason
+                # A fresh process: none of the first one's memory, the same chain behind it.
+                _, self.client = start(self, self.facilitator)
+                self.assertIsNot(self.client.app, first_worker.app)
+                with self.assertLogs("mcp_server.payments", "WARNING"):
+                    self.assert_never_asks_to_sign_again(self.paid_scrape(headers)[0])
+        self.assertEqual(len(self.facilitator.settled), 1)
+
+    def test_other_reasons_that_mention_a_nonce_are_plain_refusals(self):
+        self.facilitator.verify_answer = VerifyResponse(
+            is_valid=False, invalid_reason="invalid_exact_cardano_payload_nonce_not_on_chain")
+        with self.assertLogs("mcp_server.payments", "WARNING"):
+            response, _ = self.paid_scrape()
+        self.assertEqual((response.status_code, response.json()["error_code"]), (402, "payment_rejected"))
+
+    def hang_up_during(self, step, headers):
+        """Start a paid call, drop it once `step` is reached, and let anything already sent land."""
+        async def call():
+            reached = asyncio.Event()
+
+            async def slow_fetch(**_):
+                if step == "handler":
+                    reached.set()
+                    await asyncio.sleep(60)
+                return dict(PAGE)
+
+            async def slow_settle(payload, requirements):
+                await StubFacilitator.settle(self.facilitator, payload, requirements)  # it lands
+                reached.set()
+                await asyncio.sleep(60)
+
+            transport = httpx.ASGITransport(app=self.server.app)
+            with mock.patch.object(self.server.scraper, "scrape", slow_fetch), \
+                    mock.patch.object(self.facilitator, "settle", slow_settle):
+                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                    running = asyncio.create_task(client.post("/api/scrape", json=GOOD, headers=headers))
+                    await asyncio.wait_for(reached.wait(), 5)
+                    running.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await running
+        asyncio.run(call())
+
+    def test_a_hang_up_while_settling_never_asks_for_a_second_payment(self):
+        headers = self.pay(self.client.post("/api/scrape", json={}))
+        self.hang_up_during("settle", headers)
+        self.assertEqual(len(self.facilitator.settled), 1)
+        # x402 looks at the expiry before the nonce, so a late retry is refused for its age.
+        expired = VerifyResponse(is_valid=False, invalid_reason="invalid_exact_evm_payload_authorization_valid_before")
+        for answer in (None, expired):
+            self.facilitator.verify_answer = answer
+            with self.assertLogs("mcp_server.payments", "WARNING"):
+                self.assert_never_asks_to_sign_again(self.paid_scrape(headers)[0])
+
+    def test_a_result_lost_after_settling_never_asks_for_a_second_payment(self):
+        """The server finished and was paid; the caller was gone. A drained wallet must not read as "sign again"."""
+        self.fetches(return_value=dict(PAGE))
+        _, headers = self.paid_scrape()
+        self.facilitator.verify_answer = VerifyResponse(is_valid=False, invalid_reason="insufficient_funds")
+        with self.assertLogs("mcp_server.payments", "WARNING"):
+            self.assert_never_asks_to_sign_again(self.paid_scrape(headers)[0])
+
+    def test_a_hang_up_during_the_call_frees_the_payment_and_charges_nothing(self):
+        headers = self.pay(self.client.post("/api/scrape", json={}))
+        self.hang_up_during("handler", headers)
+        self.assertEqual(self.facilitator.settled, [])
+        self.fetches(return_value=dict(PAGE))
+        self.assertEqual(self.paid_scrape(headers)[0].status_code, 200)
+
+    def test_one_payment_runs_one_call_at_a_time(self):
+        headers = self.pay(self.client.post("/api/scrape", json={}))
+        payment = json.loads(base64.b64decode(headers["PAYMENT-SIGNATURE"]))
+        payment["payload"]["authorization"]["from"] = payment["payload"]["authorization"]["from"].lower()
+        payment["payload"]["extra"] = 1
+        respelled = {"PAYMENT-SIGNATURE": base64.b64encode(json.dumps(payment).encode()).decode()}
+
+        async def slow_fetch(**_):
+            await asyncio.sleep(0.3)
+            return dict(PAGE)
+
+        async def six():
+            transport = httpx.ASGITransport(app=self.server.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                return await asyncio.gather(*(
+                    client.post("/api/scrape", json=GOOD, headers=h) for h in [headers] * 5 + [respelled]))
+
+        fetch = self.fetches(side_effect=slow_fetch)
+        responses = asyncio.run(six())
+        self.assertEqual(sorted(r.status_code for r in responses), [200] + [409] * 5)
+        self.assertEqual(fetch.await_count, 1)
+        for response in responses:
+            if response.status_code == 409:
+                self.assertEqual(response.json()["error_code"], "payment_in_use")
+                self.assertNotIn("PAYMENT-REQUIRED", response.headers)
+
+    def test_every_way_out_frees_the_payment(self):
+        client = TestClient(self.server.app, raise_server_exceptions=False)
+        headers = self.pay(self.client.post("/api/scrape", json={}))
+        with self.assertLogs(level="WARNING"):
+            self.fetches(side_effect=RuntimeError("timed out"))
+            self.assertEqual(client.post("/api/scrape", json=GOOD, headers=headers).status_code, 503)
+            self.assertEqual(client.post("/api/scrape", json={"wrong": 1}, headers=headers).status_code, 422)
+            with mock.patch.object(self.server, "record", side_effect=KeyError("handler crashed")):
+                self.assertEqual(client.post("/api/scrape", json=GOOD, headers=headers).status_code, 500)
+            self.facilitator.verify_answer = httpx.ReadTimeout("")
+            self.assertEqual(client.post("/api/scrape", json=GOOD, headers=headers).status_code, 503)
+            self.facilitator.verify_answer = VerifyResponse(is_valid=False, invalid_reason="insufficient_funds")
+            self.assertEqual(client.post("/api/scrape", json=GOOD, headers=headers).status_code, 402)
+        self.assertEqual(self.server.app.state.payment_gate._in_flight, set())
+        self.facilitator.verify_answer = None
+        self.fetches(return_value=dict(PAGE))
+        self.assertEqual(client.post("/api/scrape", json=GOOD, headers=headers).status_code, 200)
+
+    def test_the_memory_of_sent_payments_is_capped_and_drops_the_oldest(self):
+        self.fetches(return_value=dict(PAGE))
+        gate_class = sys.modules["mcp_server.payments"].PaymentGate
+        self.assertEqual(gate_class.MAX_SENT, 10_000)
+        self.client.post("/api/scrape", json={})
+        sent = self.server.app.state.payment_gate._sent
+        sent.update((f"payment-{n}", None) for n in range(10_000))
+        self.paid_scrape()
+        self.assertEqual(len(sent), 10_000)
+        self.assertNotIn("payment-0", sent)
+        self.assertIn("payment-1", sent)
+
     def test_a_refused_payment_says_why_and_does_not_run_the_call(self):
         fetch = self.fetches(return_value=dict(PAGE))
         cases = {"insufficient_funds": "insufficient_funds", "db.internal said no": "unspecified"}

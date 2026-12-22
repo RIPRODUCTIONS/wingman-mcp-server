@@ -14,7 +14,6 @@ sign a second payment.
 """
 import asyncio
 import hashlib
-import json
 import logging
 import re
 import time
@@ -107,9 +106,24 @@ _REFUSED_REASONS = {
 }
 
 
+# x402's codes for an authorization the chain has already used: the money may have moved. Exact
+# matches, because other codes that mention a nonce are about a payment that never went out.
+_USED_REASONS = {
+    "nonce_already_used",
+    "invalid_exact_evm_nonce_already_used",
+    "permit2_invalid_nonce",
+}
+
+
+def _authorization(payment: PaymentPayload) -> dict:
+    """The signed transfer inside an EVM payment, or {} if there is none to identify it by."""
+    signed = payment.payload.get("authorization") or payment.payload.get("permit2Authorization")
+    return signed if isinstance(signed, dict) and signed.get("from") and signed.get("nonce") else {}
+
+
 def _refused_outright(result: SettleResponse) -> bool:
     reason = _reason_code(result.error_reason)
-    if result.transaction or "nonce" in reason:  # sent, or this authorization was used before
+    if result.transaction or reason in _USED_REASONS:
         return False
     return reason in _REFUSED_REASONS or reason.startswith("invalid_exact_evm_payload_")
 
@@ -125,7 +139,7 @@ def record(request: Request, service: str, status: int, duration_ms: int, error:
 class PaymentGate:
     """One x402 resource server for the life of the app, connected to its facilitator on first use."""
 
-    MAX_UNSURE = 10_000
+    MAX_SENT = 10_000
 
     def __init__(self, pay_to: str, facilitator: Any = None):
         if facilitator is None:
@@ -139,8 +153,10 @@ class PaymentGate:
         self._pay_to = pay_to
         self._server = x402ResourceServer(facilitator)
         self._server.register(network_id(), ExactEvmServerScheme())
-        # Payments whose settlement had no clear answer, so a retry is never told to sign again.
-        self._unsure: OrderedDict[str, None] = OrderedDict()
+        # Payments sent to be settled and not plainly refused, so a retry is never told to sign again.
+        # It includes ones that settled: a caller who hung up does not know that. In this process only.
+        self._sent: OrderedDict[str, None] = OrderedDict()
+        self._in_flight: set[str] = set()
         self._lock = asyncio.Lock()
         self._ready = False
         self._problem = ""
@@ -188,25 +204,47 @@ class PaymentGate:
             payment = decode_payment_signature_header(header)
         except Exception:
             payment = None
-        if not isinstance(payment, PaymentPayload):
+        signed = _authorization(payment) if isinstance(payment, PaymentPayload) else {}
+        if not signed:
             return self._payment_required(path, request, requirements, "unreadable_payment")
         accepted = self._server.find_matching_requirements(requirements, payment)
         if accepted is None:
             return self._payment_required(path, request, requirements, "wrong_price_or_network")
 
-        key = hashlib.sha256(json.dumps(payment.payload, sort_keys=True).encode()).hexdigest()
+        # The authorization, not the header: the same payment can be encoded in more than one way.
+        key = hashlib.sha256(f"{signed['from']}:{signed['nonce']}".lower().encode()).hexdigest()
+        if key in self._in_flight:
+            return self._busy()
+        self._in_flight.add(key)
+        try:
+            return await self._paid_call(path, request, call_next, requirements, payment, accepted, key, signed["from"])
+        finally:  # also when the handler raises or the caller hangs up
+            self._in_flight.discard(key)
+
+    async def _paid_call(
+        self,
+        path: str,
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+        requirements: list[PaymentRequirements],
+        payment: PaymentPayload,
+        accepted: PaymentRequirements,
+        key: str,
+        signer: str,
+    ) -> Response:
         try:
             verified = await self._server.verify_payment(payment, accepted)
         except Exception:
             log.exception("verify failed for %s", path)
-            return self._unknown() if key in self._unsure else self._unavailable(
+            return self._unknown() if key in self._sent else self._unavailable(
                 "The payment facilitator could not check this payment."
             )
         if not verified.is_valid:
             log.warning("payment refused for %s: %s %s", path, verified.invalid_reason, verified.invalid_message)
-            if key in self._unsure:
+            reason = _reason_code(verified.invalid_reason)
+            if key in self._sent or reason in _USED_REASONS:
                 return self._unknown()
-            return self._payment_required(path, request, requirements, _reason_code(verified.invalid_reason))
+            return self._payment_required(path, request, requirements, reason)
 
         request.state.payment_verified = True
         response = await call_next(request)
@@ -214,7 +252,11 @@ class PaymentGate:
             return response
         body = b"".join([chunk async for chunk in response.body_iterator])
 
-        service, status, ms = getattr(request.state, "awaiting_settlement", (route.service, response.status_code, None))
+        service, status, ms = getattr(request.state, "awaiting_settlement", (PAID_ROUTES[path].service, response.status_code, None))
+        sent_before = key in self._sent
+        self._sent[key] = None  # before settling, so a hang-up while it settles is remembered too
+        while len(self._sent) > self.MAX_SENT:
+            self._sent.popitem(last=False)
         try:
             settled = await self._server.settle_payment(payment, accepted)
         except Exception:
@@ -222,9 +264,7 @@ class PaymentGate:
             settled = None
 
         if settled is not None and settled.success:
-            self._unsure.pop(key, None)
-            signed = payment.payload.get("authorization") or payment.payload.get("permit2Authorization") or {}
-            payer = settled.payer or verified.payer or signed.get("from")
+            payer = settled.payer or verified.payer or signer
             db.log_request(service, status, payer, int(accepted.amount) / 1_000_000, ms)  # USDC has 6 decimals
             headers = dict(response.headers)
             headers[PAYMENT_RESPONSE_HEADER] = encode_payment_response_header(settled)
@@ -232,12 +272,10 @@ class PaymentGate:
 
         if settled is not None:
             log.warning("settle refused for %s: %s %s", path, settled.error_reason, settled.error_message)
-            if key not in self._unsure and _refused_outright(settled):
+            if not sent_before and _refused_outright(settled):
+                self._sent.pop(key, None)
                 db.log_request(service, 402, None, None, ms, "settlement_failed")
                 return self._refused(settled)
-        self._unsure[key] = None
-        while len(self._unsure) > self.MAX_UNSURE:
-            self._unsure.popitem(last=False)
         db.log_request(service, 502, None, None, ms, "settlement_unknown")
         return self._unknown(settled.transaction if settled else "")
 
@@ -303,6 +341,17 @@ class PaymentGate:
             },
             status_code=402,
             headers={PAYMENT_RESPONSE_HEADER: encode_payment_response_header(safe)},
+        )
+
+    @staticmethod
+    def _busy() -> JSONResponse:
+        return JSONResponse(
+            {
+                "error": "A call with this same payment is still running.",
+                "error_code": "payment_in_use",
+                "next_step": "Wait for that call's answer. Do not sign a new payment for it.",
+            },
+            status_code=409,
         )
 
     @staticmethod

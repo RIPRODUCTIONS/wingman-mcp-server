@@ -78,6 +78,7 @@ With payments on, the same calls answer 402 until they carry a payment:
 | 402 | `payment_rejected` | The call did not run; `reason` says why. Sign a new payment unless an earlier call with this one answered `settlement_unknown` |
 | 402 | `settlement_failed` | The payment was refused and the result is withheld. Fix `reason`, then sign a new payment |
 | 502 | `settlement_unknown` | The payment may have been taken. Check the chain, or send the same `PAYMENT-SIGNATURE` again; do not sign a new one yet |
+| 409 | `payment_in_use` | A call with this payment is still running. Wait for its answer |
 | 422 | `invalid_request` | Change what `error` names; `example_body` is a body that works |
 | 503 | `payments_unavailable` | Wait for `Retry-After`. On your own copy, check that `FACILITATOR_URL` supports your `NETWORK` |
 

@@ -17,7 +17,7 @@ PAY_TO = "0x0000000000000000000000000000000000000001"
 
 
 class StubFacilitator:
-    """Says yes to every payment on the networks it supports, and counts what it is asked."""
+    """Says yes to every payment on the networks it supports, once each, and counts what it is asked."""
 
     def __init__(self, networks=("eip155:84532",)):
         self.networks = networks
@@ -27,6 +27,8 @@ class StubFacilitator:
         self.supported_calls = 0
         self.verified = []
         self.settled = []
+        self.used = set()  # nonces the chain has taken: they outlive any one server process
+        self.used_reason = "nonce_already_used"
 
     def get_supported(self):
         self.supported_calls += 1
@@ -41,6 +43,8 @@ class StubFacilitator:
             raise self.verify_answer
         if self.verify_answer:
             return self.verify_answer
+        if payload.payload["authorization"]["nonce"] in self.used:
+            return VerifyResponse(is_valid=False, invalid_reason=self.used_reason)
         return VerifyResponse(is_valid=True, payer=payload.payload["authorization"]["from"])
 
     async def settle(self, payload, requirements):
@@ -49,6 +53,7 @@ class StubFacilitator:
         if self.settle_answer:
             return self.settle_answer
         self.settled.append(requirements)
+        self.used.add(payload.payload["authorization"]["nonce"])
         return SettleResponse(success=True, transaction="0xabc", network=requirements.network)
 
 
