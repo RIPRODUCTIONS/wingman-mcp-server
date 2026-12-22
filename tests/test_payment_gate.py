@@ -8,18 +8,15 @@ Each "off" case has an "on" case beside it: a config that answered False to
 everything would pass the "off" cases alone.
 """
 
+import base64
 import importlib
-import importlib.util
+import json
 import os
-import sys
-import tempfile
 import unittest
-from pathlib import Path
 from unittest import mock
 
 import config
-
-ROOT = Path(__file__).resolve().parent.parent
+from app_under_test import StubFacilitator, start
 
 
 def load_config(**env):
@@ -74,37 +71,7 @@ class UnpaidRequests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        from fastapi.testclient import TestClient
-
-        cls.scratch = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(cls.scratch.cleanup)
-        env = {k: v for k, v in os.environ.items() if k not in ("REQUIRE_PAYMENT", "NETWORK")}
-        env.update(
-            DB_PATH=str(Path(cls.scratch.name) / "requests.db"),
-            WALLET_ADDRESS="0x0000000000000000000000000000000000000001",
-            WALLET_PRIVATE_KEY="0x01",
-        )
-        patcher = mock.patch.dict(os.environ, env, clear=True)
-        patcher.start()
-        cls.addClassCleanup(patcher.stop)
-        with mock.patch("dotenv.load_dotenv"):
-            cls.server = cls._load_server()
-        cls.client = TestClient(cls.server.app)
-        cls.client.__enter__()
-        cls.addClassCleanup(cls.client.__exit__, None, None, None)
-
-    @staticmethod
-    def _load_server():
-        # The repo root is the mcp_server package (it uses relative imports), as in the Dockerfile.
-        for name in [n for n in sys.modules if n == "mcp_server" or n.startswith("mcp_server.")]:
-            del sys.modules[name]
-        spec = importlib.util.spec_from_file_location(
-            "mcp_server", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)]
-        )
-        package = importlib.util.module_from_spec(spec)
-        sys.modules["mcp_server"] = package
-        spec.loader.exec_module(package)
-        return importlib.import_module("mcp_server.server")
+        cls.server, cls.client = start(cls, StubFacilitator())
 
     def post_scrape(self):
         # Never reaches the network: either the gate answers first, or the URL is refused as non-http.
@@ -113,7 +80,8 @@ class UnpaidRequests(unittest.TestCase):
     def test_unpaid_call_with_nothing_configured_is_answered_402(self):
         response = self.post_scrape()
         self.assertEqual(response.status_code, 402)
-        self.assertEqual(response.json()["accepts"][0]["maxAmountRequired"], "30000")  # $0.03 in USDC units
+        required = json.loads(base64.b64decode(response.headers["PAYMENT-REQUIRED"]))
+        self.assertEqual(required["accepts"][0]["amount"], "30000")  # $0.03 in USDC units
 
     def test_health_is_free_and_reports_the_gate(self):
         response = self.client.get("/health")

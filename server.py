@@ -20,20 +20,20 @@ import base64
 import logging
 import time
 from contextlib import asynccontextmanager
-from typing import Any, Optional
+from typing import Optional
 
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from . import config
 from . import db
+from .payments import PAID_ROUTES, PaymentGate, network_id, paid_path, record
 from .wallet import load_address
 from .services import image_gen, llm as llm_service, scraper, seo, content as content_service
-
-# x402 middleware
-from x402.fastapi.middleware import require_payment
 
 logging.basicConfig(
     level=logging.INFO,
@@ -67,94 +67,51 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
+# ---------------------------------------------------------------------------
+# Payment gate
+# ---------------------------------------------------------------------------
+
+@app.middleware("http")
+async def payment_router(request: Request, call_next):
+    """Send paid routes through the x402 gate."""
+    path = paid_path(request)
+    if not config.REQUIRE_PAYMENT or path is None:
+        return await call_next(request)
+
+    # Built once, on the first paid call: the wallet address is loaded at startup.
+    gate = getattr(app.state, "payment_gate", None)
+    if gate is None:
+        config.WALLET_ADDRESS = config.WALLET_ADDRESS or load_address()
+        gate = app.state.payment_gate = PaymentGate(pay_to=config.WALLET_ADDRESS)
+    return await gate(path, request, call_next)
+
+
+# Added after the gate so it wraps it: a browser can then read the 402 and its headers.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_methods=["*"],
-    allow_headers=["*", "X-PAYMENT", "X-PAYMENT-RESPONSE"],
-    expose_headers=["X-PAYMENT-RESPONSE"],
+    allow_headers=["*"],
+    expose_headers=["PAYMENT-REQUIRED", "PAYMENT-RESPONSE", "Retry-After"],
 )
 
 
-# ---------------------------------------------------------------------------
-# Payment middleware factory — applied conditionally
-# ---------------------------------------------------------------------------
-
-def _payment_middleware(service_key: str, path: str, description: str):
-    """Return x402 payment middleware if REQUIRE_PAYMENT is true, else passthrough."""
-    if not config.REQUIRE_PAYMENT:
-        # No-op middleware: just calls next handler
-        async def passthrough(request: Request, call_next):
-            return await call_next(request)
-        return passthrough
-
-    return require_payment(
-        price=config.PRICES[service_key],
-        pay_to_address=config.WALLET_ADDRESS or "0x0000000000000000000000000000000000000000",
-        path=path,
-        description=description,
-        network=config.NETWORK,
-        facilitator_config={"url": config.FACILITATOR_URL},
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request: Request, exc: RequestValidationError):
+    """FastAPI's 422, plus one line saying what to change and a body that works."""
+    problems = "; ".join(
+        f"{'.'.join(str(part) for part in e['loc'][1:]) or 'body'}: {e['msg']}" for e in exc.errors()
     )
-
-
-# Register payment middleware for each paid endpoint
-# FastAPI processes middleware in reverse-registration order.
-# We register after startup so WALLET_ADDRESS is populated.
-
-@app.middleware("http")
-async def payment_router(request: Request, call_next):
-    """Route payment middleware based on path."""
-    if not config.REQUIRE_PAYMENT:
-        return await call_next(request)
-
-    # Lazy-init address (populated in lifespan but middleware registered before startup)
-    pay_to = config.WALLET_ADDRESS
-    if not pay_to:
-        pay_to = load_address()
-        config.WALLET_ADDRESS = pay_to
-
-    _paid_routes = {
-        "/api/generate-image":   ("image_gen",   config.PRICES["image_gen"],   "Flux Schnell image generation"),
-        "/api/chat":             ("chat",         config.PRICES["chat"],        "LLM chat completion (Ollama)"),
-        "/api/scrape":           ("scrape",       config.PRICES["scrape"],      "Web scraping + data extraction"),
-        "/api/seo-audit":        ("seo_audit",    config.PRICES["seo_audit"],   "SEO audit"),
-        "/api/generate-content": ("content_gen",  config.PRICES["content_gen"], "Content generation"),
+    body = {
+        "error": f"Invalid request. {problems}",
+        "error_code": "invalid_request",
+        "detail": jsonable_encoder(exc.errors()),
     }
-
-    path = request.url.path
-    if path not in _paid_routes:
-        return await call_next(request)
-
-    _, price, description = _paid_routes[path]
-
-    mw = require_payment(
-        price=price,
-        pay_to_address=pay_to,
-        path=path,
-        description=description,
-        network=config.NETWORK,
-        facilitator_config={"url": config.FACILITATOR_URL},
-    )
-    return await mw(request, call_next)
-
-
-# ---------------------------------------------------------------------------
-# Helper: extract payment info from request state for logging
-# ---------------------------------------------------------------------------
-
-def _payer_from_request(request: Request) -> tuple[str | None, float | None]:
-    """Extract payer address and amount from x402 state (set by middleware)."""
-    try:
-        reqs = getattr(request.state, "payment_details", None)
-        if reqs is None:
-            return None, None
-        payer = getattr(getattr(request.state, "verify_response", None), "payer", None)
-        amount_str = getattr(reqs, "max_amount_required", "0")
-        amount_usd = int(amount_str) / 1_000_000  # USDC has 6 decimals
-        return payer, amount_usd
-    except Exception:
-        return None, None
+    path = paid_path(request)
+    if path:
+        body["example_body"] = PAID_ROUTES[path].example
+    return JSONResponse(body, status_code=422)
 
 
 # ---------------------------------------------------------------------------
@@ -205,18 +162,10 @@ async def health():
 
 
 @app.get("/.well-known/x402")
-async def x402_discovery():
+async def x402_discovery(request: Request):
     """x402 discovery endpoint — lists all paid routes and their prices."""
-    base_url = "http://localhost:8402"
+    base_url = str(request.base_url).rstrip("/")
     intel_url = "http://localhost:8403"
-
-    mcp_routes = {
-        "/api/generate-image":   ("image_gen",  config.PRICES["image_gen"],  "Flux Schnell image generation via ComfyUI"),
-        "/api/chat":             ("chat",        config.PRICES["chat"],       "LLM chat completion via Ollama"),
-        "/api/scrape":           ("scrape",      config.PRICES["scrape"],     "Web scraping and data extraction"),
-        "/api/seo-audit":        ("seo_audit",   config.PRICES["seo_audit"],  "Full SEO audit"),
-        "/api/generate-content": ("content_gen", config.PRICES["content_gen"],"AI content generation"),
-    }
 
     # Intel API routes (served on :8403, listed here for unified discovery)
     intel_routes = {
@@ -225,15 +174,16 @@ async def x402_discovery():
     }
 
     routes = []
-    for path, (svc, price, desc) in mcp_routes.items():
+    for path, route in PAID_ROUTES.items():
         routes.append({
-            "path":        path,
-            "method":      "POST",
-            "service":     svc,
-            "price":       price,
-            "network":     config.NETWORK,
-            "description": desc,
-            "resource":    f"{base_url}{path}",
+            "path":         path,
+            "method":       "POST",
+            "service":      route.service,
+            "price":        config.PRICES[route.service],
+            "network":      config.NETWORK,
+            "description":  route.description,
+            "resource":     f"{base_url}{path}",
+            "example_body": route.example,
         })
 
     for path, (svc, price, desc) in intel_routes.items():
@@ -249,10 +199,11 @@ async def x402_discovery():
         })
 
     return {
-        "x402_version": 1,
-        "pay_to":   config.WALLET_ADDRESS,
-        "network":  config.NETWORK,
-        "routes":   routes,
+        "x402_version": 2,
+        "pay_to":        config.WALLET_ADDRESS,
+        "network":       config.NETWORK,
+        "network_caip2": network_id(),
+        "routes":        routes,
     }
 
 
@@ -269,7 +220,6 @@ async def stats():
 @app.post("/api/generate-image")
 async def api_generate_image(body: ImageGenRequest, request: Request):
     t0 = time.monotonic()
-    payer, amount_usd = _payer_from_request(request)
 
     try:
         png_bytes = await image_gen.generate_image(
@@ -280,16 +230,16 @@ async def api_generate_image(body: ImageGenRequest, request: Request):
         )
     except RuntimeError as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("image_gen", 503, payer, amount_usd, ms, str(e))
+        record(request, "image_gen", 503, ms, str(e))
         return JSONResponse({"error": str(e), "service": "ComfyUI"}, status_code=503)
     except Exception as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("image_gen", 500, payer, amount_usd, ms, str(e))
+        record(request, "image_gen", 500, ms, str(e))
         log.exception("image_gen unexpected error")
         return JSONResponse({"error": "Internal error"}, status_code=500)
 
     ms = int((time.monotonic() - t0) * 1000)
-    db.log_request("image_gen", 200, payer, amount_usd, ms)
+    record(request, "image_gen", 200, ms)
 
     encoded = base64.b64encode(png_bytes).decode()
     return JSONResponse({
@@ -305,7 +255,6 @@ async def api_generate_image(body: ImageGenRequest, request: Request):
 @app.post("/api/chat")
 async def api_chat(body: ChatRequest, request: Request):
     t0 = time.monotonic()
-    payer, amount_usd = _payer_from_request(request)
 
     try:
         result = await llm_service.chat(
@@ -315,16 +264,16 @@ async def api_chat(body: ChatRequest, request: Request):
         )
     except RuntimeError as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("chat", 503, payer, amount_usd, ms, str(e))
+        record(request, "chat", 503, ms, str(e))
         return JSONResponse({"error": str(e), "service": "Ollama/LiteLLM"}, status_code=503)
     except Exception as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("chat", 500, payer, amount_usd, ms, str(e))
+        record(request, "chat", 500, ms, str(e))
         log.exception("chat unexpected error")
         return JSONResponse({"error": "Internal error"}, status_code=500)
 
     ms = int((time.monotonic() - t0) * 1000)
-    db.log_request("chat", 200, payer, amount_usd, ms)
+    record(request, "chat", 200, ms)
     result["duration_ms"] = ms
     return JSONResponse(result)
 
@@ -332,7 +281,6 @@ async def api_chat(body: ChatRequest, request: Request):
 @app.post("/api/scrape")
 async def api_scrape(body: ScrapeRequest, request: Request):
     t0 = time.monotonic()
-    payer, amount_usd = _payer_from_request(request)
 
     try:
         result = await scraper.scrape(
@@ -341,20 +289,20 @@ async def api_scrape(body: ScrapeRequest, request: Request):
         )
     except ValueError as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("scrape", 400, payer, amount_usd, ms, str(e))
+        record(request, "scrape", 400, ms, str(e))
         return JSONResponse({"error": str(e)}, status_code=400)
     except RuntimeError as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("scrape", 503, payer, amount_usd, ms, str(e))
+        record(request, "scrape", 503, ms, str(e))
         return JSONResponse({"error": str(e)}, status_code=503)
     except Exception as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("scrape", 500, payer, amount_usd, ms, str(e))
+        record(request, "scrape", 500, ms, str(e))
         log.exception("scrape unexpected error")
         return JSONResponse({"error": "Internal error"}, status_code=500)
 
     ms = int((time.monotonic() - t0) * 1000)
-    db.log_request("scrape", 200, payer, amount_usd, ms)
+    record(request, "scrape", 200, ms)
     result["duration_ms"] = ms
     return JSONResponse(result)
 
@@ -362,26 +310,25 @@ async def api_scrape(body: ScrapeRequest, request: Request):
 @app.post("/api/seo-audit")
 async def api_seo_audit(body: SEOAuditRequest, request: Request):
     t0 = time.monotonic()
-    payer, amount_usd = _payer_from_request(request)
 
     try:
         result = await seo.audit(url=body.url)
     except ValueError as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("seo_audit", 400, payer, amount_usd, ms, str(e))
+        record(request, "seo_audit", 400, ms, str(e))
         return JSONResponse({"error": str(e)}, status_code=400)
     except RuntimeError as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("seo_audit", 503, payer, amount_usd, ms, str(e))
+        record(request, "seo_audit", 503, ms, str(e))
         return JSONResponse({"error": str(e)}, status_code=503)
     except Exception as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("seo_audit", 500, payer, amount_usd, ms, str(e))
+        record(request, "seo_audit", 500, ms, str(e))
         log.exception("seo_audit unexpected error")
         return JSONResponse({"error": "Internal error"}, status_code=500)
 
     ms = int((time.monotonic() - t0) * 1000)
-    db.log_request("seo_audit", 200, payer, amount_usd, ms)
+    record(request, "seo_audit", 200, ms)
     result["duration_ms"] = ms
     return JSONResponse(result)
 
@@ -389,7 +336,6 @@ async def api_seo_audit(body: SEOAuditRequest, request: Request):
 @app.post("/api/generate-content")
 async def api_generate_content(body: ContentRequest, request: Request):
     t0 = time.monotonic()
-    payer, amount_usd = _payer_from_request(request)
 
     try:
         result = await content_service.generate(
@@ -400,19 +346,19 @@ async def api_generate_content(body: ContentRequest, request: Request):
         )
     except ValueError as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("content_gen", 400, payer, amount_usd, ms, str(e))
+        record(request, "content_gen", 400, ms, str(e))
         return JSONResponse({"error": str(e)}, status_code=400)
     except RuntimeError as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("content_gen", 503, payer, amount_usd, ms, str(e))
+        record(request, "content_gen", 503, ms, str(e))
         return JSONResponse({"error": str(e), "service": "Ollama/LiteLLM"}, status_code=503)
     except Exception as e:
         ms = int((time.monotonic() - t0) * 1000)
-        db.log_request("content_gen", 500, payer, amount_usd, ms, str(e))
+        record(request, "content_gen", 500, ms, str(e))
         log.exception("content_gen unexpected error")
         return JSONResponse({"error": "Internal error"}, status_code=500)
 
     ms = int((time.monotonic() - t0) * 1000)
-    db.log_request("content_gen", 200, payer, amount_usd, ms)
+    record(request, "content_gen", 200, ms)
     result["duration_ms"] = ms
     return JSONResponse(result)
