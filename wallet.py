@@ -17,7 +17,7 @@ import stat
 from pathlib import Path
 
 from eth_account import Account
-from eth_utils import is_address
+from eth_utils import is_address, is_checksum_address
 
 from . import config
 
@@ -36,7 +36,10 @@ def get_or_create_wallet() -> tuple[str, str]:
     env_key  = os.environ.get("WALLET_PRIVATE_KEY", "")
     if env_addr:
         # Never fall through to another wallet: payments would go where the owner is not looking.
-        if not is_address(env_addr):
+        # An address in one letter case carries no checksum; a mixed one must match its own.
+        digits = env_addr[2:]
+        plain = digits in (digits.lower(), digits.upper())
+        if not (env_addr.startswith("0x") and is_address(env_addr) and (plain or is_checksum_address(env_addr))):
             raise ValueError("WALLET_ADDRESS is not a wallet address: expected 0x and 40 hex digits, checksum intact")
         return env_addr, env_key
     if env_key:

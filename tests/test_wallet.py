@@ -39,8 +39,13 @@ class Wallet(unittest.TestCase):
         self.assertEqual(self.load(), made)
         self.assertEqual(self.load(WALLET_ADDRESS=f" {CHECKSUMMED} "), CHECKSUMMED)
 
+    def test_an_address_in_one_letter_case_is_accepted(self):
+        for address in (CHECKSUMMED.lower(), "0x" + CHECKSUMMED[2:].upper()):
+            with self.subTest(address):
+                self.assertEqual(self.load(WALLET_ADDRESS=address), address)
+
     def test_a_mistyped_address_stops_the_server(self):
-        for bad in ("0x123", "not-an-address", CHECKSUMMED[:-1] + "4", CHECKSUMMED.replace("fCD6", "FCD6")):
+        for bad in ("0x123", "not-an-address", CHECKSUMMED[2:], CHECKSUMMED[:-1] + "4", CHECKSUMMED.replace("fCD6", "FCD6")):
             with self.subTest(bad), self.assertRaisesRegex(ValueError, "WALLET_ADDRESS"):
                 self.load(WALLET_ADDRESS=bad)
         self.assertFalse(self.file.exists())
