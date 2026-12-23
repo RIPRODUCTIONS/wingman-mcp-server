@@ -17,6 +17,7 @@ import stat
 from pathlib import Path
 
 from eth_account import Account
+from eth_utils import is_address, is_checksum_address
 
 from . import config
 
@@ -26,14 +27,23 @@ def get_or_create_wallet() -> tuple[str, str]:
     Return (address, private_key_hex).
 
     Priority:
-      1. WALLET_ADDRESS + WALLET_PRIVATE_KEY env vars (CI / secrets manager)
+      1. WALLET_ADDRESS env var. WALLET_PRIVATE_KEY is optional: the server only
+         receives, so without it the returned key is empty.
       2. Persisted wallet.json
       3. Generate fresh keypair and persist
     """
-    env_addr = os.environ.get("WALLET_ADDRESS", "")
+    env_addr = os.environ.get("WALLET_ADDRESS", "").strip()
     env_key  = os.environ.get("WALLET_PRIVATE_KEY", "")
-    if env_addr and env_key:
+    if env_addr:
+        # Never fall through to another wallet: payments would go where the owner is not looking.
+        # An address in one letter case carries no checksum; a mixed one must match its own.
+        digits = env_addr[2:]
+        plain = digits in (digits.lower(), digits.upper())
+        if not (env_addr.startswith("0x") and is_address(env_addr) and (plain or is_checksum_address(env_addr))):
+            raise ValueError("WALLET_ADDRESS is not a wallet address: expected 0x and 40 hex digits, checksum intact")
         return env_addr, env_key
+    if env_key:
+        raise ValueError("WALLET_PRIVATE_KEY is set without WALLET_ADDRESS: set the address to be paid at")
 
     key_file = Path(config.WALLET_KEY_FILE)
     key_file.parent.mkdir(parents=True, exist_ok=True)

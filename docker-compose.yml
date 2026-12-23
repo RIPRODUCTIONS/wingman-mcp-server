@@ -14,6 +14,8 @@ services:
       # Every /api/* call pays via x402 before it runs. Set "false" for a free test
       # server; that is only allowed with NETWORK=base-sepolia, anything else refuses to start.
       - REQUIRE_PAYMENT=${REQUIRE_PAYMENT:-true}
+      # The wallet to be paid at (address only, no private key). Empty = one is made in the data volume.
+      - WALLET_ADDRESS=${WALLET_ADDRESS:-}
       # Optional: chat and image endpoints need these backends reachable.
       - OLLAMA_URL=${OLLAMA_URL:-http://host.docker.internal:11434}
       - COMFYUI_URL=${COMFYUI_URL:-http://host.docker.internal:8188}
