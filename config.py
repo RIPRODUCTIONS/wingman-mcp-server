@@ -39,7 +39,7 @@ if not REQUIRE_PAYMENT and NETWORK != "base-sepolia":
         "for free. Set REQUIRE_PAYMENT=true, or NETWORK=base-sepolia for a free test server."
     )
 
-# Our receive address — overridden by WALLET_ADDRESS env var after wallet init
+# Our receive address: WALLET_ADDRESS if set, else the wallet wallet.py makes on first run
 WALLET_ADDRESS: str = os.environ.get("WALLET_ADDRESS", "")
 
 # ---------------------------------------------------------------------------

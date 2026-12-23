@@ -106,7 +106,9 @@ It starts on testnet (`NETWORK=base-sepolia`) with payments on (`REQUIRE_PAYMENT
 carry an x402 payment. Set `REQUIRE_PAYMENT=false` for a free test server; that is allowed only on the testnet, and a
 server on `NETWORK=base` refuses to start with payments off. To take real USDC, set `NETWORK=base` and point
 `FACILITATOR_URL` at an x402 v2 facilitator that supports Base (`eip155:8453`) and needs no API key, because this
-server sends none; with the default, paid calls on Base answer 503. The SEO audit, scrape and content endpoints work on their own; chat and image generation also need Ollama (`OLLAMA_URL`) and
+server sends none; with the default, paid calls on Base answer 503. `https://facilitator.payai.network` is one: a real
+0.002 USDC chat call settled through it on 2026-12-23. To be paid at your own wallet, set `WALLET_ADDRESS`; the server
+never needs the private key. The SEO audit, scrape and content endpoints work on their own; chat and image generation also need Ollama (`OLLAMA_URL`) and
 ComfyUI (`COMFYUI_URL`).
 
 Without Docker:
