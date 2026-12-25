@@ -16,12 +16,11 @@ Returns: dict with audit results and score (0-100).
 """
 import time
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 
-import httpx
 from bs4 import BeautifulSoup
 
-from .netguard import MAX_REDIRECTS, PublicOnlyTransport
+from .fetch import absolute_url, fetch
 
 _HEADERS = {
     "User-Agent": (
@@ -49,34 +48,14 @@ async def audit(url: str) -> dict[str, Any]:
         Audit dict with score, issues, and extracted metadata
 
     Raises:
-        ValueError: Invalid URL scheme
-        RuntimeError: Fetch failed
+        Refused: the URL cannot be used
+        Unavailable: the site did not deliver the page
     """
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        raise ValueError(f"Only http/https URLs supported, got: {parsed.scheme}")
-
-    base_domain = f"{parsed.scheme}://{parsed.netloc}"
     issues: list[dict] = []
 
     # Fetch with timing
     t0 = time.monotonic()
-    try:
-        async with httpx.AsyncClient(
-            follow_redirects=True,
-            max_redirects=MAX_REDIRECTS,
-            timeout=20.0,
-            headers=_HEADERS,
-            transport=PublicOnlyTransport(),
-        ) as client:
-            resp = await client.get(url)
-    except httpx.ConnectError as e:
-        raise RuntimeError(f"Could not connect to {url}: {e}")
-    except httpx.TooManyRedirects:
-        raise RuntimeError(f"Too many redirects fetching {url}")
-    except httpx.TimeoutException:
-        raise RuntimeError(f"Request timed out: {url}")
-
+    resp = await fetch(url, _HEADERS)
     response_ms = int((time.monotonic() - t0) * 1000)
     content_size_bytes = len(resp.content)
     final_url = str(resp.url)
@@ -191,18 +170,21 @@ async def audit(url: str) -> dict[str, Any]:
     internal_links: list[str] = []
     external_links: list[str] = []
     nofollow_count = 0
+    final_host = urlparse(final_url).netloc  # where the redirects ended: example.com is often www.example.com
 
     for a in all_links:
         href = a.get("href", "").strip()
         if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
             continue
-        abs_href = urljoin(final_url, href)
+        abs_href = absolute_url(final_url, href)
+        if abs_href is None:
+            continue
         rel = a.get("rel", [])
         if isinstance(rel, str):
             rel = rel.split()
         if "nofollow" in rel:
             nofollow_count += 1
-        if urlparse(abs_href).netloc == parsed.netloc:
+        if urlparse(abs_href).netloc == final_host:
             internal_links.append(abs_href)
         else:
             external_links.append(abs_href)

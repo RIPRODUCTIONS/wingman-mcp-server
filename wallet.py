@@ -14,6 +14,7 @@ Usage:
 import json
 import os
 import stat
+import time
 from pathlib import Path
 
 from eth_account import Account
@@ -49,9 +50,7 @@ def get_or_create_wallet() -> tuple[str, str]:
     key_file.parent.mkdir(parents=True, exist_ok=True)
 
     if key_file.exists():
-        with open(key_file) as f:
-            data = json.load(f)
-        return data["address"], data["private_key"]
+        return _read(key_file)
 
     # Generate new wallet
     Account.enable_unaudited_hdwallet_features()
@@ -65,13 +64,29 @@ def get_or_create_wallet() -> tuple[str, str]:
         "network":     config.NETWORK,
         "warning":     "Keep private_key secret. Never commit this file.",
     }
-    with open(key_file, "w") as f:
+    try:
+        # Owner-only from the first byte. O_EXCL: of several workers starting at once one makes the
+        # wallet and the others use it, so nobody is paid at an address whose key was overwritten.
+        fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, stat.S_IRUSR | stat.S_IWUSR)
+    except FileExistsError:
+        return _read(key_file)
+    with os.fdopen(fd, "w") as f:
         json.dump(payload, f, indent=2)
 
-    # Restrict permissions: owner read/write only
-    os.chmod(key_file, stat.S_IRUSR | stat.S_IWUSR)
-
     return address, private_key
+
+
+def _read(key_file: Path) -> tuple[str, str]:
+    """The saved wallet. Waits up to a second, in case another worker is writing it right now."""
+    for attempt in range(20):
+        try:
+            data = json.loads(key_file.read_text())
+            break
+        except json.JSONDecodeError:
+            if attempt == 19:
+                raise
+            time.sleep(0.05)
+    return data["address"], data["private_key"]
 
 
 def load_address() -> str:

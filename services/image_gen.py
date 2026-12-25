@@ -18,6 +18,7 @@ from typing import Any
 import httpx
 
 from .. import config
+from .errors import Unavailable
 
 
 # ---------------------------------------------------------------------------
@@ -111,7 +112,15 @@ def _build_workflow(prompt: str, width: int, height: int, steps: int) -> dict[st
     }
 
 
-async def generate_image(
+async def generate_image(prompt: str, width: int = 1024, height: int = 1024, steps: int = 4) -> bytes:
+    """_generate, with a connection that breaks at any step reported as Unavailable."""
+    try:
+        return await _generate(prompt, width, height, steps)
+    except httpx.HTTPError as e:
+        raise Unavailable("image_failed", f"ComfyUI gave no answer: {e!r}") from e
+
+
+async def _generate(
     prompt: str,
     width:  int = 1024,
     height: int = 1024,
@@ -121,7 +130,7 @@ async def generate_image(
     Submit to ComfyUI, poll until done, return PNG bytes.
 
     Raises:
-        RuntimeError: ComfyUI unreachable or generation failed
+        Unavailable: ComfyUI unreachable or generation failed
     """
     width  = max(64, min(2048, width  - (width  % 8)))
     height = max(64, min(2048, height - (height % 8)))
@@ -134,12 +143,17 @@ async def generate_image(
         try:
             resp = await client.post("/prompt", json={"prompt": workflow})
             resp.raise_for_status()
-        except httpx.ConnectError:
-            raise RuntimeError("ComfyUI is not running at " + config.COMFYUI_URL)
+        except httpx.ConnectError as e:
+            raise Unavailable("image_down", "ComfyUI is not running at " + config.COMFYUI_URL) from e
         except httpx.HTTPStatusError as e:
-            raise RuntimeError(f"ComfyUI /prompt error {e.response.status_code}: {e.response.text[:200]}")
+            raise Unavailable(
+                "image_failed", f"ComfyUI /prompt error {e.response.status_code}: {e.response.text[:200]}"
+            ) from e
 
-        prompt_id = resp.json()["prompt_id"]
+        try:
+            prompt_id = resp.json()["prompt_id"]
+        except (ValueError, KeyError, TypeError) as e:
+            raise Unavailable("image_failed", f"ComfyUI sent an unreadable answer: {resp.text[:200]}") from e
 
         # 2. Poll /history until done (max 120s)
         deadline = time.time() + 120
@@ -156,17 +170,17 @@ async def generate_image(
 
             entry = data[prompt_id]
             if "outputs" not in entry:
-                raise RuntimeError("ComfyUI generation failed: no outputs in history")
+                raise Unavailable("image_failed", "ComfyUI generation failed: no outputs in history")
 
             for node_out in entry["outputs"].values():
                 if "images" in node_out:
                     output_images.extend(node_out["images"])
             break
         else:
-            raise RuntimeError("ComfyUI generation timed out after 120s")
+            raise Unavailable("image_timeout", "ComfyUI generation timed out after 120s")
 
         if not output_images:
-            raise RuntimeError("ComfyUI returned no images")
+            raise Unavailable("image_failed", "ComfyUI returned no images")
 
         # 3. Fetch the image bytes
         img_meta = output_images[0]

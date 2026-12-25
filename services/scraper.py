@@ -9,12 +9,11 @@ Returns: dict with extracted data
 """
 import re
 from typing import Any
-from urllib.parse import urljoin, urlparse
 
-import httpx
 from bs4 import BeautifulSoup
 
-from .netguard import MAX_REDIRECTS, PublicOnlyTransport
+from .errors import Refused
+from .fetch import absolute_url, fetch
 
 _HEADERS = {
     "User-Agent": (
@@ -44,37 +43,20 @@ async def scrape(url: str, extract_fields: list[str] | None = None) -> dict[str,
         Dict of extracted data plus metadata (url, status_code, content_type)
 
     Raises:
-        ValueError: Invalid URL scheme
-        RuntimeError: Fetch failed
+        Refused: the URL or extract_fields cannot be used
+        Unavailable: the site did not deliver the page
     """
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        raise ValueError(f"Only http/https URLs are supported, got: {parsed.scheme}")
-
     fields = set(extract_fields or ["title", "text", "meta"])
     unknown = fields - _ALLOWED_FIELDS
     if unknown:
-        raise ValueError(f"Unknown extract_fields: {unknown}. Allowed: {_ALLOWED_FIELDS}")
+        raise Refused("bad_fields", f"Unknown extract_fields: {unknown}. Allowed: {_ALLOWED_FIELDS}")
 
-    try:
-        async with httpx.AsyncClient(
-            follow_redirects=True,
-            max_redirects=MAX_REDIRECTS,
-            timeout=20.0,
-            headers=_HEADERS,
-            transport=PublicOnlyTransport(),
-        ) as client:
-            resp = await client.get(url)
-    except httpx.ConnectError as e:
-        raise RuntimeError(f"Could not connect to {url}: {e}")
-    except httpx.TooManyRedirects:
-        raise RuntimeError(f"Too many redirects fetching {url}")
-    except httpx.TimeoutException:
-        raise RuntimeError(f"Request to {url} timed out")
+    resp = await fetch(url, _HEADERS)
+    final_url = str(resp.url)  # links are relative to where the redirects ended
 
     content_type = resp.headers.get("content-type", "")
     result: dict[str, Any] = {
-        "url":          str(resp.url),
+        "url":          final_url,
         "status_code":  resp.status_code,
         "content_type": content_type,
     }
@@ -90,18 +72,14 @@ async def scrape(url: str, extract_fields: list[str] | None = None) -> dict[str,
     title_tag = soup.find("title")
     result["title"] = title_tag.get_text(strip=True) if title_tag else ""
 
-    if "text" in fields:
-        # Clean body text: strip scripts, styles, nav, footer
-        for tag in soup(["script", "style", "nav", "footer", "header", "noscript"]):
-            tag.decompose()
-        result["text"] = " ".join(soup.get_text(" ", strip=True).split())[:10000]
-
     if "links" in fields:
         links = []
         for a in soup.find_all("a", href=True):
             href = a["href"].strip()
             if href and not href.startswith(("#", "javascript:", "mailto:", "tel:")):
-                abs_href = urljoin(url, href)
+                abs_href = absolute_url(final_url, href)
+                if abs_href is None:
+                    continue
                 links.append({"text": a.get_text(strip=True)[:120], "href": abs_href})
         result["links"] = links[:100]
 
@@ -124,8 +102,11 @@ async def scrape(url: str, extract_fields: list[str] | None = None) -> dict[str,
     if "images" in fields:
         images = []
         for img in soup.find_all("img", src=True):
+            src = absolute_url(final_url, img["src"])
+            if src is None:
+                continue
             images.append({
-                "src": urljoin(url, img["src"]),
+                "src": src,
                 "alt": img.get("alt", ""),
             })
         result["images"] = images[:50]
@@ -158,5 +139,11 @@ async def scrape(url: str, extract_fields: list[str] | None = None) -> dict[str,
             except Exception:
                 pass
         result["structured_data"] = structured
+
+    if "text" in fields:
+        # Last, because it takes the tree apart: strip scripts, styles, nav, footer
+        for tag in soup(["script", "style", "nav", "footer", "header", "noscript"]):
+            tag.decompose()
+        result["text"] = " ".join(soup.get_text(" ", strip=True).split())[:10000]
 
     return result
