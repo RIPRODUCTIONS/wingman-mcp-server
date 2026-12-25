@@ -4,21 +4,30 @@ services:
   wingman-mcp-server:
     build: https://github.com/RIPRODUCTIONS/wingman-mcp-server.git#main
     ports:
-      - "8402:8402"
+      # Only this machine can call the server, for free while payments are off. To open it to others on purpose,
+      # first set REQUIRE_PAYMENT=true, then BIND_ADDRESS=0.0.0.0. Otherwise anyone uses your Ollama and ComfyUI.
+      - "${BIND_ADDRESS:-127.0.0.1}:8402:8402"
     environment:
       - PORT=8402
       # base-sepolia = testnet, no real money. Set to "base" for real USDC.
       - NETWORK=${NETWORK:-base-sepolia}
       # Checks and settles payments. The default serves testnets only, so NETWORK=base needs another one.
       - FACILITATOR_URL=${FACILITATOR_URL:-https://x402.org/facilitator}
-      # Every /api/* call pays via x402 before it runs. Set "false" for a free test
-      # server; that is only allowed with NETWORK=base-sepolia, anything else refuses to start.
-      - REQUIRE_PAYMENT=${REQUIRE_PAYMENT:-true}
+      # Payments are off. To switch them on, put REQUIRE_PAYMENT=true in a file .env next to this one, first with
+      # NETWORK=base-sepolia. NETWORK=base refuses to start while they are off.
+      - REQUIRE_PAYMENT=${REQUIRE_PAYMENT-false}
       # The wallet to be paid at (address only, no private key). Empty = one is made in the data volume.
       - WALLET_ADDRESS=${WALLET_ADDRESS:-}
       # Optional: chat and image endpoints need these backends reachable.
       - OLLAMA_URL=${OLLAMA_URL:-http://host.docker.internal:11434}
       - COMFYUI_URL=${COMFYUI_URL:-http://host.docker.internal:8188}
+      # The model for chat and content, and further ones a chat call may name, separated by commas.
+      - DEFAULT_LLM_MODEL=${DEFAULT_LLM_MODEL:-}
+      - CHAT_MODELS=${CHAT_MODELS:-}
+      # Limits; empty = the values in config.py.
+      - MAX_CALLS=${MAX_CALLS:-}
+      - MAX_CALLS_PER_CALLER=${MAX_CALLS_PER_CALLER:-}
+      - MAX_CHAT_CHARACTERS=${MAX_CHAT_CHARACTERS:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

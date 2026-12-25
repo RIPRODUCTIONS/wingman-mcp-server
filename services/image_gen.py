@@ -10,7 +10,7 @@ Workflow uses the native Flux pipeline with separate model files:
 Returns: PNG bytes
 """
 import asyncio
-import base64
+import contextlib
 import random
 import time
 from typing import Any
@@ -20,6 +20,8 @@ import httpx
 from .. import config
 from .errors import Unavailable
 
+
+IMAGE_SECONDS = 120  # errors.MESSAGES names this limit to the caller
 
 # ---------------------------------------------------------------------------
 # API prompt workflow (API format, not UI graph format)
@@ -155,8 +157,8 @@ async def _generate(
         except (ValueError, KeyError, TypeError) as e:
             raise Unavailable("image_failed", f"ComfyUI sent an unreadable answer: {resp.text[:200]}") from e
 
-        # 2. Poll /history until done (max 120s)
-        deadline = time.time() + 120
+        # 2. Poll /history until done (at most IMAGE_SECONDS)
+        deadline = time.time() + IMAGE_SECONDS
         output_images: list[dict] = []
 
         while time.time() < deadline:
@@ -177,7 +179,11 @@ async def _generate(
                     output_images.extend(node_out["images"])
             break
         else:
-            raise Unavailable("image_timeout", "ComfyUI generation timed out after 120s")
+            # Nobody waits for it any more. If it has not begun, take it out of ComfyUI's queue, where such images
+            # would pile up without a limit. One that has begun runs to its end.
+            with contextlib.suppress(httpx.HTTPError):
+                await client.post("/queue", json={"delete": [prompt_id]})
+            raise Unavailable("image_timeout", f"ComfyUI generation timed out after {IMAGE_SECONDS}s")
 
         if not output_images:
             raise Unavailable("image_failed", "ComfyUI returned no images")

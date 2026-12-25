@@ -31,10 +31,11 @@ from pydantic import BaseModel, Field
 
 from . import config
 from . import db
+from .limits import BodyLimit, Calls, caller
 from .payments import PAID_ROUTES, PaymentGate, network_id, paid_path, record
 from .wallet import load_address
 from .services import image_gen, llm as llm_service, scraper, seo, content as content_service
-from .services.errors import public_message
+from .services.errors import Refused, public_message
 
 logging.basicConfig(
     level=logging.INFO,
@@ -54,7 +55,16 @@ async def lifespan(app: FastAPI):
     log.info("=== x402 MCP Server ===")
     log.info("Wallet:        %s", address)
     log.info("Network:       %s", config.NETWORK)
-    log.info("Payment gate:  %s", config.REQUIRE_PAYMENT)
+    if config.REQUIRE_PAYMENT:
+        log.info("Payments:      on, every /api/* call pays")
+    else:
+        log.warning(
+            "Payments:      off, anyone who can reach this server calls /api/* for free, on your Ollama and ComfyUI. "
+            "To open it to others, first set REQUIRE_PAYMENT=true, then publish its port "
+            "(with docker-compose.yml: BIND_ADDRESS=0.0.0.0)"
+        )
+    log.info("Limits:        %s calls at once, %s per caller", config.MAX_CALLS, config.MAX_CALLS_PER_CALLER)
+    log.info("Chat models:   %s", ", ".join(config.CHAT_MODELS))
     log.info("Facilitator:   %s", config.FACILITATOR_URL)
     for svc, price in config.PRICES.items():
         log.info("  %-20s %s", svc, price)
@@ -67,17 +77,32 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+calls = Calls()
 
 
 # ---------------------------------------------------------------------------
-# Payment gate
+# Limits and payment gate
 # ---------------------------------------------------------------------------
 
 @app.middleware("http")
-async def payment_router(request: Request, call_next):
-    """Send paid routes through the x402 gate."""
+async def limited(request: Request, call_next):
+    """One turn per /api/* call, from before its payment is checked until its answer is ready to be sent."""
     path = paid_path(request)
-    if not config.REQUIRE_PAYMENT or path is None:
+    if path is None:
+        return await call_next(request)
+    who = caller(request.client.host if request.client else None)
+    refusal = calls.begin(who)
+    if refusal:
+        return refusal
+    try:
+        return await payment_router(path, request, call_next)
+    finally:
+        calls.end(who)
+
+
+async def payment_router(path: str, request: Request, call_next):
+    """Send paid routes through the x402 gate."""
+    if not config.REQUIRE_PAYMENT:
         return await call_next(request)
 
     # Built once, on the first paid call: the wallet address is loaded at startup.
@@ -87,6 +112,8 @@ async def payment_router(request: Request, call_next):
         gate = app.state.payment_gate = PaymentGate(pay_to=config.WALLET_ADDRESS)
     return await gate(path, request, call_next)
 
+
+app.add_middleware(BodyLimit)
 
 # Added after the gate so it wraps it: a browser can then read the 402 and its headers.
 app.add_middleware(
@@ -223,7 +250,7 @@ def failed(
 ) -> JSONResponse:
     """The answer to a call that did not work: the detail goes to the log, a fixed sentence to the caller."""
     record(request, service, status, int((time.monotonic() - t0) * 1000), str(exc))
-    if status == 400:
+    if status < 500:
         log.info("%s refused: %r", service, exc)
     else:
         log.error("%s failed with %s", service, status, exc_info=exc)
@@ -268,11 +295,14 @@ async def api_chat(body: ChatRequest, request: Request):
     t0 = time.monotonic()
 
     try:
+        llm_service.check_size(body.messages)
         result = await llm_service.chat(
             messages=body.messages,
             model=body.model,
             max_tokens=body.max_tokens,
         )
+    except Refused as e:
+        return failed(request, "chat", 413 if e.code == "messages_too_long" else 400, t0, e)
     except RuntimeError as e:
         return failed(request, "chat", 503, t0, e, upstream="Ollama/LiteLLM")
     except Exception as e:

@@ -1,16 +1,18 @@
 """What a caller is told when a paid call fails.
 
 An exception's own text is for the log: it can hold internal addresses, or whatever an upstream
-service answered. The caller only ever gets a fixed sentence from MESSAGES, picked by `code`.
+service answered. The caller only ever gets a fixed sentence from MESSAGES, picked by `code`, or
+the `public` one of a Refused, for a sentence that has to name this server's own settings.
 """
 
 
 class Refused(ValueError):
     """The caller can fix this by changing the request (400)."""
 
-    def __init__(self, code: str, detail: str):
+    def __init__(self, code: str, detail: str, public: str = ""):
         super().__init__(detail)
         self.code = code
+        self.public = public
 
 
 class Unavailable(RuntimeError):
@@ -57,4 +59,4 @@ DEFAULTS = {
 
 
 def public_message(exc: Exception, status: int) -> str:
-    return MESSAGES.get(getattr(exc, "code", ""), DEFAULTS[status])
+    return getattr(exc, "public", "") or MESSAGES.get(getattr(exc, "code", "")) or DEFAULTS[status]

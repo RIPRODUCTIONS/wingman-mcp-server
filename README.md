@@ -44,8 +44,21 @@ curl -O https://raw.githubusercontent.com/RIPRODUCTIONS/wingman-mcp-server/main/
 docker compose up -d --build     # builds the main branch from GitHub; run it again to update
 ```
 
-It starts on the testnet with payments on, so every `/api/*` call must carry an x402 payment. `REQUIRE_PAYMENT=false`
-makes a free test server; with `NETWORK=base` the server refuses to start that way.
+It starts on the testnet with payments off, and only the machine it runs on can call it.
+
+**Switch payments on:** put `REQUIRE_PAYMENT=true` in a file `.env` next to `docker-compose.yml` and run
+`docker compose up -d`. Try it on the testnet first, then [take real USDC](docs/usage.md#taking-real-usdc).
+
+**Open it to others:** first switch payments on, then add `BIND_ADDRESS=0.0.0.0` to `.env` and run `docker compose up -d`.
+With payments off, anyone who reaches port 8402 uses your Ollama and ComfyUI for free.
+
+**With the Hostinger button** the server starts on your VPS, but `http://your-vps-ip:8402` does not answer until you open it:
+in Docker Manager, open the project's YAML editor, first change the payment line to `- REQUIRE_PAYMENT=true`, then the line
+under `ports:` to `- "0.0.0.0:8402:8402"`, and deploy. If the VPS has a firewall, allow port 8402 there too. To use it
+privately instead, leave the file as it is, run `ssh -L 8402:127.0.0.1:8402 root@your-vps-ip` on your computer and call
+`http://localhost:8402`.
+
+Already running a copy? [CHANGELOG.md](CHANGELOG.md) says what changes for you.
 
 The `wingman-data` volume holds the receiving wallet and the request log. Back it up; `docker compose down -v` deletes it.
 
@@ -55,7 +68,8 @@ The `wingman-data` volume holds the receiving wallet and the request log. Back i
 ## Settings
 
 Names only; [.env.example](.env.example) and [config.py](config.py) explain them. `NETWORK`, `REQUIRE_PAYMENT`,
-`WALLET_ADDRESS`, `FACILITATOR_URL`, `OLLAMA_URL`, `LITELLM_URL`, `COMFYUI_URL`, `DEFAULT_LLM_MODEL`, `PORT`, `DB_PATH`,
+`WALLET_ADDRESS`, `FACILITATOR_URL`, `BIND_ADDRESS` (Docker only), `OLLAMA_URL`, `LITELLM_URL`, `COMFYUI_URL`,
+`DEFAULT_LLM_MODEL`, `CHAT_MODELS`, `MAX_CALLS`, `MAX_CALLS_PER_CALLER`, `MAX_CHAT_CHARACTERS`, `PORT`, `DB_PATH`,
 `WALLET_KEY_FILE`, `WALLET_PRIVATE_KEY` (never needed).
 
 ## License

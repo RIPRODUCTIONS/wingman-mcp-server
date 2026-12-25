@@ -35,10 +35,10 @@ curl -X POST https://agent.wingmanprotocol.com/mcp \
 
 ## Call your own copy
 
-Start it free on the testnet, from the folder holding `docker-compose.yml` (see the [README](../README.md#deploy)):
+Start it on the testnet, where payments are off and only this machine can call it, from the folder holding `docker-compose.yml` (see the [README](../README.md#deploy)):
 
 ```bash
-REQUIRE_PAYMENT=false docker compose up -d
+docker compose up -d
 
 # Routes, prices and an example body for each
 curl http://localhost:8402/.well-known/x402
@@ -54,7 +54,7 @@ curl -X POST http://localhost:8402/api/chat \
   -d '{"messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
-With payments on, the same calls answer 402 until they carry a payment:
+With payments on (`REQUIRE_PAYMENT=true`), the same calls answer 402 until they carry a payment:
 
 | Status | `error_code` | What to do |
 |---|---|---|
@@ -64,6 +64,9 @@ With payments on, the same calls answer 402 until they carry a payment:
 | 502 | `settlement_unknown` | The payment may have been taken. Check the chain, or send the same `PAYMENT-SIGNATURE` again; do not sign a new one yet |
 | 409 | `payment_in_use` | A call with this payment is still running. Wait for its answer |
 | 422 | `invalid_request` | Change what `error` names; `example_body` is a body that works |
+| 429 | `too_many_calls` | Wait for `Retry-After`, or for one of your running calls to finish, then send it again |
+| 413 | `body_too_large` | Send a smaller request |
+| 408 | `body_too_slow` | Send the whole request within 20 seconds |
 | 503 | `payments_unavailable` | Wait for `Retry-After`. On your own copy, check that `FACILITATOR_URL` supports your `NETWORK` |
 
 Scrape and SEO audit read pages of up to 5 MB, before and after decompression, and wait at most 60 seconds. A larger page
@@ -72,6 +75,22 @@ answers 400, a slower one 503; neither is charged. A page is read in a process o
 table cells), also answers 400 and is not charged. Two pages are read at a time; further calls wait.
 When a process is over a limit it is killed, and the next call gets its turn at most 2 seconds later. Should the system take
 longer to end the process, there are more than two for that long. macOS and Windows have only the limit on time.
+
+### Limits on calls
+
+These hold with payments on and off. A refused call is never charged.
+
+| Limit | Default | Setting | Answer over it |
+|---|---|---|---|
+| Calls running at once from one address (IPv6: one /64 network) | 4 | `MAX_CALLS_PER_CALLER` | 429, `too_many_calls`, `Retry-After` |
+| Calls running at once in total | 8 | `MAX_CALLS` | 429, `too_many_calls`, `Retry-After` |
+| `messages` of a chat, as JSON | 32,000 characters | `MAX_CHAT_CHARACTERS` | 413, `error` names the limit |
+| Whole request | 64,000 bytes and 12 for each allowed chat character | | 413, `body_too_large` |
+| Time for the request to arrive | 20 seconds | | 408, `body_too_slow` |
+| `model` of a chat | the default model only | `DEFAULT_LLM_MODEL`, `CHAT_MODELS` | 400, `error` names the models on offer |
+
+Behind a reverse proxy, or when Docker hides the callers' addresses, all callers count as one: set
+`MAX_CALLS_PER_CALLER` as high as `MAX_CALLS`. Each server process counts for itself; the Docker image runs one.
 
 ## x402 Payment
 
@@ -83,7 +102,7 @@ All endpoints accept x402 payments in USDC on Base L2. The `/.well-known/x402` e
 
 ## Taking real USDC
 
-To take real USDC, set `NETWORK=base` and point
+To take real USDC, set `REQUIRE_PAYMENT=true` and `NETWORK=base`, and point
 `FACILITATOR_URL` at an x402 v2 facilitator that supports Base (`eip155:8453`) and needs no API key, because this
 server sends none; with the default, paid calls on Base answer 503. `https://facilitator.payai.network` is one: a real
 0.002 USDC chat call settled through it on 2026-12-23. To be paid at your own wallet, set `WALLET_ADDRESS`; the server
