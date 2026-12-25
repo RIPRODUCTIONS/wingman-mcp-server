@@ -53,9 +53,10 @@ It starts on the testnet with payments off, and only the machine it runs on can 
 With payments off, anyone who reaches port 8402 uses your Ollama and ComfyUI for free.
 
 **With the Hostinger button** the server starts on your VPS, but `http://your-vps-ip:8402` does not answer until you open it:
-in the compose file in Docker Manager, first write `REQUIRE_PAYMENT=true`, then change `127.0.0.1` to `0.0.0.0`, and apply it
-with **Update**. If the VPS has a firewall, allow port 8402 there too. To use it privately instead, leave the file as it is,
-run `ssh -L 8402:127.0.0.1:8402 root@your-vps-ip` on your computer and call `http://localhost:8402`.
+in Docker Manager, open the project's YAML editor, first change the payment line to `- REQUIRE_PAYMENT=true`, then the line
+under `ports:` to `- "0.0.0.0:8402:8402"`, and deploy. If the VPS has a firewall, allow port 8402 there too. To use it
+privately instead, leave the file as it is, run `ssh -L 8402:127.0.0.1:8402 root@your-vps-ip` on your computer and call
+`http://localhost:8402`.
 
 Already running a copy? [CHANGELOG.md](CHANGELOG.md) says what changes for you.
 

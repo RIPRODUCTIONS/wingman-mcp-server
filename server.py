@@ -60,8 +60,8 @@ async def lifespan(app: FastAPI):
     else:
         log.warning(
             "Payments:      off, anyone who can reach this server calls /api/* for free, on your Ollama and ComfyUI. "
-            "docker-compose.yml lets in this machine only; to open it to others, first set REQUIRE_PAYMENT=true, "
-            "then BIND_ADDRESS=0.0.0.0"
+            "To open it to others, first set REQUIRE_PAYMENT=true, then publish its port "
+            "(with docker-compose.yml: BIND_ADDRESS=0.0.0.0)"
         )
     log.info("Limits:        %s calls at once, %s per caller", config.MAX_CALLS, config.MAX_CALLS_PER_CALLER)
     log.info("Chat models:   %s", ", ".join(config.CHAT_MODELS))

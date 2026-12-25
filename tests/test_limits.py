@@ -12,6 +12,11 @@ import time
 import unittest
 from unittest import mock
 
+from eth_account import Account
+from x402 import x402ClientSync
+from x402.http.utils import decode_payment_required_header, encode_payment_signature_header
+from x402.mechanisms.evm.exact import register_exact_evm_client
+
 from app_under_test import StubFacilitator, serve, start
 
 CHAT = {"messages": [{"role": "user", "content": "hi"}]}
@@ -77,12 +82,13 @@ class Limits(unittest.TestCase):
     def setUp(self):
         self.facilitator = StubFacilitator()
 
-    def post(self, path="/api/chat", body=CHAT, caller="203.0.113.1", raw=None):
+    def post(self, path="/api/chat", body=CHAT, caller="203.0.113.1", raw=None, payment=None):
         """(status, answer, headers). uvicorn takes the caller's address from a proxy on this machine."""
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
         with contextlib.closing(connection):
             data = raw if raw is not None else json.dumps(body).encode()
-            connection.request("POST", path, data, {"Content-Type": "application/json", "X-Forwarded-For": caller})
+            headers = {"Content-Type": "application/json", "X-Forwarded-For": caller}
+            connection.request("POST", path, data, headers | ({"PAYMENT-SIGNATURE": payment} if payment else {}))
             response = connection.getresponse()
             return response.status, json.loads(response.read()), response.headers
 
@@ -244,14 +250,20 @@ class Limits(unittest.TestCase):
 
     def test_a_refused_call_is_refused_before_its_payment_is_looked_at(self):
         self.begin(REQUIRE_PAYMENT="true", MAX_CALLS="1", MAX_CALLS_PER_CALLER="1")
-        self.assertEqual(self.post()[0], 402)  # control: payments are on
+        self.backend.go.set()
+        status, _, headers = self.post()
+        self.assertEqual(status, 402)
+        buyer = register_exact_evm_client(x402ClientSync(), Account.create())
+        signed = buyer.create_payment_payload(decode_payment_required_header(headers["PAYMENT-REQUIRED"]))
+        payment = encode_payment_signature_header(signed)
         self.assertIsNone(self.server.calls.begin("someone"))  # a call that takes a while
-        status, answer, _ = self.post()
+        status, answer, _ = self.post(payment=payment)
         self.assertEqual(status, 429)
         self.assertIn("Nothing was charged", answer["error"])
-        self.server.calls.end("someone")
-        self.assertEqual(self.post()[0], 402)
         self.assertEqual((self.facilitator.verified, self.facilitator.settled), ([], []))
+        self.server.calls.end("someone")
+        self.assertEqual(self.post(payment=payment)[0], 200)  # the same payment is still good, and is taken once
+        self.assertEqual((len(self.facilitator.verified), len(self.facilitator.settled)), (1, 1))
 
     def test_who_counts_as_one_caller(self):
         self.begin()

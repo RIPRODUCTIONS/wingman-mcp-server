@@ -27,6 +27,7 @@ These apply to every copy as soon as it runs the new code, with payments on or o
   model. If your callers use others, set `CHAT_MODELS=first,second`; with Docker this needs the new `docker-compose.yml`.
 - **Calls at once:** 8 in total and 4 from one address; more get a 429. Settings: `MAX_CALLS`, `MAX_CALLS_PER_CALLER`.
 - **Size:** `messages` of a chat up to 32,000 characters (`MAX_CHAT_CHARACTERS`); more gets a 413.
-- **Images:** an image given up after 120 seconds is taken out of ComfyUI's queue.
+- **Slow requests:** a request that takes more than 20 seconds to arrive gets a 408.
+- **Images:** an image given up after 120 seconds is taken out of ComfyUI's queue, unless ComfyUI has already begun it.
 
 All limits: [docs/usage.md](docs/usage.md#limits-on-calls).

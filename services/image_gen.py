@@ -179,7 +179,8 @@ async def _generate(
                     output_images.extend(node_out["images"])
             break
         else:
-            # Nobody waits for it any more. Left in ComfyUI's queue, such images would pile up without a limit.
+            # Nobody waits for it any more. If it has not begun, take it out of ComfyUI's queue, where such images
+            # would pile up without a limit. One that has begun runs to its end.
             with contextlib.suppress(httpx.HTTPError):
                 await client.post("/queue", json={"delete": [prompt_id]})
             raise Unavailable("image_timeout", f"ComfyUI generation timed out after {IMAGE_SECONDS}s")

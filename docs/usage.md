@@ -64,6 +64,9 @@ With payments on (`REQUIRE_PAYMENT=true`), the same calls answer 402 until they 
 | 502 | `settlement_unknown` | The payment may have been taken. Check the chain, or send the same `PAYMENT-SIGNATURE` again; do not sign a new one yet |
 | 409 | `payment_in_use` | A call with this payment is still running. Wait for its answer |
 | 422 | `invalid_request` | Change what `error` names; `example_body` is a body that works |
+| 429 | `too_many_calls` | Wait for `Retry-After`, or for one of your running calls to finish, then send it again |
+| 413 | `body_too_large` | Send a smaller request |
+| 408 | `body_too_slow` | Send the whole request within 20 seconds |
 | 503 | `payments_unavailable` | Wait for `Retry-After`. On your own copy, check that `FACILITATOR_URL` supports your `NETWORK` |
 
 Scrape and SEO audit read pages of up to 5 MB, before and after decompression, and wait at most 60 seconds. A larger page
@@ -81,10 +84,10 @@ These hold with payments on and off. A refused call is never charged.
 |---|---|---|---|
 | Calls running at once from one address (IPv6: one /64 network) | 4 | `MAX_CALLS_PER_CALLER` | 429, `too_many_calls`, `Retry-After` |
 | Calls running at once in total | 8 | `MAX_CALLS` | 429, `too_many_calls`, `Retry-After` |
-| `messages` of a chat, as JSON | 32,000 characters | `MAX_CHAT_CHARACTERS` | 413 |
+| `messages` of a chat, as JSON | 32,000 characters | `MAX_CHAT_CHARACTERS` | 413, `error` names the limit |
 | Whole request | 64,000 bytes and 12 for each allowed chat character | | 413, `body_too_large` |
 | Time for the request to arrive | 20 seconds | | 408, `body_too_slow` |
-| `model` of a chat | the default model only | `DEFAULT_LLM_MODEL`, `CHAT_MODELS` | 400, names the models on offer |
+| `model` of a chat | the default model only | `DEFAULT_LLM_MODEL`, `CHAT_MODELS` | 400, `error` names the models on offer |
 
 Behind a reverse proxy, or when Docker hides the callers' addresses, all callers count as one: set
 `MAX_CALLS_PER_CALLER` as high as `MAX_CALLS`. Each server process counts for itself; the Docker image runs one.
