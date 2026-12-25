@@ -2,6 +2,8 @@
 
 import asyncio
 import gzip
+import socket
+import threading
 import tracemalloc
 import unittest
 import zlib
@@ -9,11 +11,13 @@ from unittest import mock
 
 import httpx
 
-from services import scraper, seo
+from services import netguard, scraper, seo
+from services.fetch import fetch as fetch_page
 from test_ssrf import FakeNet
 
 FETCHERS = {"scrape": scraper.scrape, "seo-audit": seo.audit}
 IP = "93.184.216.34"
+SNOW, CAFE = "\u26c4".encode(), "Caf\u00e9".encode("latin-1")
 PAGE = """<html><head><title>T</title><script type="application/ld+json">{"a": 1}</script></head><body>
 <header><h1>Top</h1></header><nav><a href="/nav">nav</a></nav>
 <a href="http://[bad">broken</a><img src="http://[bad" alt="x"><img src="i.png" alt="y"><a href="next">next</a>
@@ -101,6 +105,85 @@ class Reading(unittest.IsolatedAsyncioTestCase):
         for name, fetch in FETCHERS.items():
             with self.subTest(name), net(**{"a.example": broken}), self.assertRaises(RuntimeError) as caught:
                 await fetch("https://a.example/")
+            self.assertEqual(caught.exception.code, "site_failed")
+
+
+class HeadersOnTheWire(unittest.IsolatedAsyncioTestCase):
+    """The other tests hand httpx finished responses. Here a local server sends raw bytes, so httpx's own parser reads them."""
+
+    READ = {
+        "plain (control)": [(b"X-A", b"a")],
+        "utf-8": [(b"X-A", SNOW)],
+        "latin-1": [(b"X-A", CAFE)],
+        "both": [(b"X-A", SNOW), (b"X-B", CAFE)],
+        "every high byte": [(b"X-A", bytes(range(0x80, 0x100)))],
+        "empty": [(b"X-A", b"")],
+        "very long": [(b"X-A", SNOW * 20_000)],
+        "repeated": [(b"Set-Cookie", b"c%d=" % i + SNOW) for i in range(50)],
+        "repeated, one empty": [(b"X-A", CAFE), (b"X-A", b""), (b"X-A", SNOW)],
+        "file name": [(b"Content-Disposition", b'inline; filename="' + CAFE + b'.html"')],
+    }
+
+    def setUp(self):
+        self.reply = b""
+        server = socket.create_server(("127.0.0.1", 0))
+        self.url = f"http://127.0.0.1:{server.getsockname()[1]}/"
+        thread = threading.Thread(target=self.serve, args=(server,))
+        thread.start()
+
+        def stop():
+            self.reply = None
+            socket.create_connection(server.getsockname()).close()  # wakes accept()
+            thread.join(10)
+            server.close()
+
+        self.addCleanup(stop)
+        # The server is on loopback, which the guard rightly refuses: let it through for this class only.
+        allow = mock.patch.object(netguard, "is_blocked", return_value=False)
+        allow.start()
+        self.addCleanup(allow.stop)
+
+    def serve(self, server):
+        while True:
+            connection, _ = server.accept()
+            with connection:
+                if self.reply is None:
+                    return
+                try:
+                    asked = b""
+                    while b"\r\n\r\n" not in asked and (part := connection.recv(65536)):
+                        asked += part
+                    connection.sendall(self.page() if asked.startswith(b"GET /moved") else self.reply)
+                except OSError:  # the client gave up first, as it does on headers without end
+                    pass
+
+    @staticmethod
+    def page(headers=(), status=b"200 OK", body=PAGE.encode()):
+        lines = [(b"Content-Type", b"text/html"), (b"Content-Length", b"%d" % len(body)), (b"Connection", b"close"), *headers]
+        return b"HTTP/1.1 " + status + b"\r\n" + b"".join(b"%s: %s\r\n" % line for line in lines) + b"\r\n" + body
+
+    async def test_any_header_a_server_sends_is_read_and_kept(self):
+        for name, headers in self.READ.items():
+            self.reply = self.page(headers)
+            with self.subTest(name):
+                got = (await fetch_page(self.url, {})).headers.raw
+                names = {n.lower() for n, _ in headers}
+                self.assertEqual([(n.lower(), v) for n, v in got if n.lower() in names], [(n.lower(), v) for n, v in headers])
+                self.assertEqual((await scraper.scrape(self.url))["title"], "T")
+                self.assertEqual((await seo.audit(self.url))["metadata"]["title"], "T")
+
+    async def test_a_redirect_is_followed_in_either_encoding(self):
+        for encoding in ("utf-8", "latin-1"):
+            self.reply = self.page([(b"Location", "/moved?q=caf\u00e9".encode(encoding))], b"302 Found", b"")
+            for name, fetch in FETCHERS.items():
+                with self.subTest(name, encoding=encoding):
+                    self.assertEqual((await fetch(self.url))["url"], self.url + "moved?q=caf%C3%A9")
+
+    async def test_headers_without_end_are_the_sites_fault(self):
+        self.reply = self.page([(b"X-A", b"a" * 500_000)])
+        for name, fetch in FETCHERS.items():
+            with self.subTest(name), self.assertRaises(RuntimeError) as caught:
+                await fetch(self.url)
             self.assertEqual(caught.exception.code, "site_failed")
 
 
