@@ -18,9 +18,8 @@ import time
 from typing import Any
 from urllib.parse import urlparse
 
-from bs4 import BeautifulSoup
-
 from .fetch import absolute_url, fetch
+from .page import Page, parsed
 
 _HEADERS = {
     "User-Agent": (
@@ -48,7 +47,7 @@ async def audit(url: str) -> dict[str, Any]:
         Audit dict with score, issues, and extracted metadata
 
     Raises:
-        Refused: the URL cannot be used
+        Refused: the URL or the page cannot be used
         Unavailable: the site did not deliver the page
     """
     issues: list[dict] = []
@@ -77,13 +76,19 @@ async def audit(url: str) -> dict[str, Any]:
             "metadata": {},
         }
 
-    soup = BeautifulSoup(resp.text, "html.parser")
+    with parsed(resp.text) as page:
+        return _report(page, issues, final_url, response_ms, content_size_bytes)
+
+
+def _report(
+    page: Page, issues: list[dict], final_url: str, response_ms: int, content_size_bytes: int
+) -> dict[str, Any]:
+    soup = page.soup
 
     # -----------------------------------------------------------------------
     # Title
     # -----------------------------------------------------------------------
-    title_tag  = soup.find("title")
-    title_text = title_tag.get_text(strip=True) if title_tag else ""
+    title_text = page.text(soup.find("title"))
 
     if not title_text:
         issues.append({"severity": "critical", "code": "missing_title",
@@ -127,7 +132,7 @@ async def audit(url: str) -> dict[str, Any]:
     headings: dict[str, list[str]] = {}
     for level in range(1, 7):
         tags = soup.find_all(f"h{level}")
-        headings[f"h{level}"] = [t.get_text(strip=True) for t in tags]
+        headings[f"h{level}"] = [page.text(t) for t in tags]
 
     h1_count = len(headings.get("h1", []))
     if h1_count == 0:
@@ -167,8 +172,7 @@ async def audit(url: str) -> dict[str, Any]:
     # Links
     # -----------------------------------------------------------------------
     all_links    = soup.find_all("a", href=True)
-    internal_links: list[str] = []
-    external_links: list[str] = []
+    internal_links = external_links = 0
     nofollow_count = 0
     final_host = urlparse(final_url).netloc  # where the redirects ended: example.com is often www.example.com
 
@@ -179,15 +183,16 @@ async def audit(url: str) -> dict[str, Any]:
         abs_href = absolute_url(final_url, href)
         if abs_href is None:
             continue
+        page.charge(len(abs_href))  # as long as the page's own address, for every link
         rel = a.get("rel", [])
         if isinstance(rel, str):
             rel = rel.split()
         if "nofollow" in rel:
             nofollow_count += 1
         if urlparse(abs_href).netloc == final_host:
-            internal_links.append(abs_href)
+            internal_links += 1
         else:
-            external_links.append(abs_href)
+            external_links += 1
 
     if not internal_links:
         issues.append({"severity": "warning", "code": "no_internal_links",
@@ -206,13 +211,7 @@ async def audit(url: str) -> dict[str, Any]:
     # -----------------------------------------------------------------------
     # Structured data
     # -----------------------------------------------------------------------
-    import json as _json
-    structured_data: list[dict] = []
-    for script in soup.find_all("script", type="application/ld+json"):
-        try:
-            structured_data.append(_json.loads(script.string or "{}"))
-        except Exception:
-            pass
+    structured_data = page.structured_data()
 
     if not structured_data:
         issues.append({"severity": "info", "code": "no_structured_data",
@@ -251,8 +250,8 @@ async def audit(url: str) -> dict[str, Any]:
             "headings":     headings,
             "og_tags":      og_tags,
             "robots":       robots_content or "index,follow (default)",
-            "internal_links_count": len(internal_links),
-            "external_links_count": len(external_links),
+            "internal_links_count": internal_links,
+            "external_links_count": external_links,
             "nofollow_links_count": nofollow_count,
             "images_total":         len(all_imgs),
             "images_missing_alt":   len(imgs_missing_alt),

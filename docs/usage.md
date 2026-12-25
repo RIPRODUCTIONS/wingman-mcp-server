@@ -67,7 +67,8 @@ With payments on, the same calls answer 402 until they carry a payment:
 | 503 | `payments_unavailable` | Wait for `Retry-After`. On your own copy, check that `FACILITATOR_URL` supports your `NETWORK` |
 
 Scrape and SEO audit read pages of up to 5 MB, before and after decompression, and wait at most 60 seconds. A larger page
-answers 400, a slower one 503; neither is charged.
+answers 400, a slower one 503; neither is charged. A page that would take more than about 150 MB of memory
+once parsed, such as one with 130,000 table cells, also answers 400 and is not charged.
 
 ## x402 Payment
 

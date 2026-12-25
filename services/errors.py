@@ -26,6 +26,7 @@ MESSAGES = {
     "bad_url": "This is not a URL that can be fetched. Send a full http:// or https:// URL.",
     "private_address": "Refusing to fetch a URL that resolves to a non-public address.",
     "page_too_large": "The page is larger than 5 MB, the most this service reads.",
+    "page_too_complex": "The page has more elements, attributes or nested parts than this service reads.",
     "bad_fields": (
         "Unknown name in extract_fields. Allowed: title, text, links, meta, headings, tables, images, "
         "og_tags, structured_data."
