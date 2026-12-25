@@ -39,8 +39,8 @@ MESSAGES = {
     "site_failed": "That site broke off the connection or sent an answer that cannot be read. Try again later.",
     "llm_down": "The language model service is not reachable right now. Try again later.",
     "llm_refused": (
-        "The language model service did not accept this request. For /api/chat, check `model` and the format "
-        "of `messages`."
+        "The language model service did not accept this request. If you sent `model` or `messages`, check them; "
+        "otherwise try again later."
     ),
     "llm_failed": "The language model service failed to answer. Try again later.",
     "image_down": "The image service is not reachable right now. Try again later.",

@@ -65,7 +65,7 @@ async def chat(
     except httpx.HTTPStatusError as e:
         if e.response.status_code not in (502, 503, 504):
             raise _failed("LiteLLM", e) from e
-    except ValueError as e:  # a 200 that is not JSON
+    except (httpx.HTTPError, ValueError) as e:  # a 200 that cannot be decompressed, or is not JSON
         raise Unavailable("llm_failed", f"LiteLLM sent an unreadable answer: {e}") from e
 
     # Fallback: Ollama native API, translate to OpenAI format

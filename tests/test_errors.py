@@ -100,9 +100,16 @@ class Failures(unittest.TestCase):
 
     def test_an_unreadable_model_answer_is_not_blamed_on_the_caller(self):
         self.upstream(lambda request: httpx.Response(200, text="<html>", request=request))
-        for path in ("/api/chat", "/api/generate-content"):
+        for path in ("/api/chat", "/api/generate-content", "/api/generate-image"):
             with self.subTest(path):
                 self.assertEqual(self.call(path)[0].status_code, 503)
+
+    def test_a_model_answer_that_cannot_be_decompressed_is_a_503(self):
+        def garbled(request):
+            return httpx.Response(200, headers={"content-encoding": "gzip"}, stream=httpx.ByteStream(b"no"), request=request)
+
+        self.upstream(garbled)
+        self.assertEqual(self.call("/api/chat")[0].status_code, 503)
 
     def test_a_refused_request_says_every_value_that_works(self):
         content, scraper = self.server.content_service, self.server.scraper

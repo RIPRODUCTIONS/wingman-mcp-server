@@ -1,5 +1,6 @@
 """Fetches the page a caller named, for scrape and seo-audit: public hosts only, bounded in size and time."""
 import asyncio
+import zlib
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -7,8 +8,52 @@ import httpx
 from .errors import Refused, Unavailable
 from .netguard import MAX_REDIRECTS, PublicOnlyTransport
 
-MAX_BYTES = 5_000_000  # after decompression; errors.MESSAGES names this limit to the caller
+MAX_BYTES = 5_000_000  # as sent and after decompression; errors.MESSAGES names this limit to the caller
 TOTAL_SECONDS = 60.0   # httpx's own timeout restarts with every chunk, so a slow drip would never end
+
+_WIRE_HEADERS = ("content-encoding", "content-length", "transfer-encoding")
+
+
+def _decompress(data: bytes, encoding: str) -> bytes:
+    """data without its Content-Encoding, stopping just past MAX_BYTES however far it would expand."""
+    names = [n for n in (part.strip().lower() for part in encoding.split(",")) if n and n != "identity"]
+    if not names or not data:
+        return data
+    if len(names) > 1 or names[0] not in ("gzip", "x-gzip", "deflate"):
+        raise Unavailable("site_failed", f"Content-Encoding {encoding!r} was not asked for")
+    try:
+        try:
+            return zlib.decompressobj(zlib.MAX_WBITS | 32).decompress(data, MAX_BYTES + 1)  # gzip or zlib
+        except zlib.error:
+            return zlib.decompressobj(-zlib.MAX_WBITS).decompress(data, MAX_BYTES + 1)  # bare deflate
+    except zlib.error as e:
+        raise Unavailable("site_failed", f"The {encoding} body cannot be read: {e}") from e
+
+
+class _BoundedTransport(PublicOnlyTransport):
+    """Reads each body here, before httpx sees it.
+
+    httpx decompresses a whole network chunk at once, so a few hundred bytes can become a gigabyte
+    before anyone can count them, and it reads the body of every redirect by itself.
+    """
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        resp = await super().handle_async_request(request)
+        try:
+            raw = bytearray()
+            async for chunk in resp.stream:
+                raw += chunk
+                if len(raw) > MAX_BYTES:
+                    break
+        finally:
+            await resp.aclose()
+        body = bytes(raw)
+        if len(body) <= MAX_BYTES:
+            body = _decompress(body, resp.headers.get("content-encoding", ""))
+        if len(body) > MAX_BYTES:
+            raise Refused("page_too_large", f"{str(request.url)!r} sent more than {MAX_BYTES} bytes")
+        headers = [(k, v) for k, v in resp.headers.multi_items() if k.lower() not in _WIRE_HEADERS]
+        return httpx.Response(resp.status_code, headers=headers, content=body, extensions=resp.extensions)
 
 
 async def fetch(url: str, headers: dict[str, str]) -> httpx.Response:
@@ -27,15 +72,11 @@ async def fetch(url: str, headers: dict[str, str]) -> httpx.Response:
             follow_redirects=True,
             max_redirects=MAX_REDIRECTS,
             timeout=20.0,
-            headers=headers,
-            transport=PublicOnlyTransport(),
-        ) as client, client.stream("GET", url) as resp:
-            body = bytearray()
-            async for chunk in resp.aiter_bytes():
-                body += chunk
-                if len(body) > MAX_BYTES:
-                    raise Refused("page_too_large", f"{url!r} sent more than {MAX_BYTES} bytes")
-    except Refused:
+            headers={**headers, "Accept-Encoding": "gzip, deflate"},  # what _decompress reads
+            transport=_BoundedTransport(),
+        ) as client:
+            return await client.get(url)
+    except (Refused, Unavailable):
         raise
     except (httpx.InvalidURL, ValueError) as e:
         raise Refused("bad_url", f"{url!r}: {e!r}") from e
@@ -47,11 +88,6 @@ async def fetch(url: str, headers: dict[str, str]) -> httpx.Response:
         raise Unavailable("site_timeout", f"Request to {url!r} timed out: {e!r}") from e
     except httpx.HTTPError as e:
         raise Unavailable("site_failed", f"Fetching {url!r} failed: {e!r}") from e
-
-    # The body is already decompressed, so the headers that describe the wire form no longer apply.
-    kept = [(k, v) for k, v in resp.headers.multi_items()
-            if k.lower() not in ("content-encoding", "content-length", "transfer-encoding")]
-    return httpx.Response(resp.status_code, headers=kept, content=bytes(body), request=resp.request)
 
 
 def absolute_url(base: str, href: str) -> str | None:

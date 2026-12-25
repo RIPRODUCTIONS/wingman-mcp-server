@@ -2,7 +2,9 @@
 
 import asyncio
 import gzip
+import tracemalloc
 import unittest
+import zlib
 from unittest import mock
 
 import httpx
@@ -19,8 +21,11 @@ PAGE = """<html><head><title>T</title><script type="application/ld+json">{"a": 1
 
 
 def _html(content, **headers):
+    # As a stream: given as content=, httpx would decompress it here, before the server under test sees it.
+    stream = httpx.ByteStream(content) if isinstance(content, bytes) else None
     return lambda request: httpx.Response(
-        200, headers={"content-type": "text/html", **headers}, content=content, request=request)
+        200, headers={"content-type": "text/html", **headers}, request=request,
+        **({"stream": stream} if stream else {"content": content}))
 
 
 def net(**pages):
@@ -78,6 +83,43 @@ class Limits(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(ValueError, "more than 5000000 bytes"):
                     await fetch("https://a.example/")
                 self.assertLessEqual(sent, 6_000_000)
+
+    async def test_a_small_compressed_reply_cannot_fill_the_memory(self):
+        """Checked by what was allocated: the size check alone came after a whole chunk had expanded."""
+        once = gzip.compress(b"x" * 60_000_000)
+        bombs = {"gzip": once, "deflate": zlib.compress(b"x" * 60_000_000), "gzip, gzip": gzip.compress(once)}
+        for name, fetch in FETCHERS.items():
+            for encoding, body in bombs.items():
+                page = _html(body, **{"content-encoding": encoding})
+                with self.subTest(name, encoding=encoding), net(**{"a.example": page}):
+                    tracemalloc.start()
+                    try:
+                        with self.assertRaises((ValueError, RuntimeError)):
+                            await fetch("https://a.example/")
+                        self.assertLess(tracemalloc.get_traced_memory()[1], 20_000_000)
+                    finally:
+                        tracemalloc.stop()
+
+    async def test_the_body_of_a_redirect_is_limited_too(self):
+        """httpx reads it on its own, before following."""
+        def redirect(content, **headers):
+            return lambda request: httpx.Response(
+                302, headers={"location": "https://b.example/", **headers}, stream=httpx.ByteStream(content), request=request)
+
+        big = {"plain": redirect(b"x" * 6_000_000),
+               "gzip": redirect(gzip.compress(b"x" * 60_000_000), **{"content-encoding": "gzip"})}
+        for name, fetch in FETCHERS.items():
+            for kind, hop in big.items():
+                with self.subTest(name, kind=kind), net(**{"a.example": hop, "b.example": _html(b"<p>end")}):
+                    with self.assertRaisesRegex(ValueError, "more than 5000000 bytes"):
+                        await fetch("https://a.example/")
+
+    async def test_every_form_of_deflate_is_read(self):
+        page = b"<html><head><title>T</title></head></html>"
+        bare = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+        for body in (zlib.compress(page), bare.compress(page) + bare.flush()):
+            with net(**{"a.example": _html(body, **{"content-encoding": "deflate"})}):
+                self.assertEqual((await scraper.scrape("https://a.example/"))["title"], "T")
 
     async def test_a_page_that_drips_is_given_up(self):
         async def drip():

@@ -150,7 +150,10 @@ async def _generate(
                 "image_failed", f"ComfyUI /prompt error {e.response.status_code}: {e.response.text[:200]}"
             ) from e
 
-        prompt_id = resp.json()["prompt_id"]
+        try:
+            prompt_id = resp.json()["prompt_id"]
+        except (ValueError, KeyError, TypeError) as e:
+            raise Unavailable("image_failed", f"ComfyUI sent an unreadable answer: {resp.text[:200]}") from e
 
         # 2. Poll /history until done (max 120s)
         deadline = time.time() + 120
