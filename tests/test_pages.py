@@ -71,6 +71,14 @@ class Reading(unittest.IsolatedAsyncioTestCase):
         with net(**{"a.example": page}):
             self.assertEqual((await scraper.scrape("https://a.example/"))["title"], "caf\u00e9")
 
+    async def test_a_charset_meant_for_host_names_is_read_as_utf_8(self):
+        for charset in ("punycode", "PUNYCODE", "idna", "no-such-charset"):
+            for kind in ("text/html", "text/plain"):
+                page = _html("<title>caf\u00e9</title>".encode(), **{"content-type": f"{kind}; charset={charset}"})
+                with self.subTest(charset, kind=kind), net(**{"a.example": page}):
+                    result = await scraper.scrape("https://a.example/")
+                    self.assertIn("caf\u00e9", result.get("title") or result["raw_text"])
+
     async def test_a_header_that_is_not_ascii_does_not_refuse_the_page(self):
         """wordpress.org sends `x-olaf: \u26c4`."""
         for name, fetch in FETCHERS.items():

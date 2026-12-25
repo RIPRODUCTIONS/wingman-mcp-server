@@ -1,7 +1,7 @@
 """
 Web scraping and structured data extraction.
 
-Fetches a URL, parses HTML with BeautifulSoup, extracts:
+Fetches a URL, parses its HTML, extracts:
   - Requested fields (text, links, meta, headings, tables, etc.)
   - Full text and title by default
 
@@ -10,10 +10,12 @@ Returns: dict with extracted data
 import re
 from typing import Any
 
-from bs4 import BeautifulSoup
-
 from .errors import Refused
-from .fetch import absolute_url, fetch
+from .fetch import fetch
+from .page import Page, parsed
+from .worker import in_worker
+
+_READER = "services.scraper:read"
 
 _HEADERS = {
     "User-Agent": (
@@ -43,7 +45,7 @@ async def scrape(url: str, extract_fields: list[str] | None = None) -> dict[str,
         Dict of extracted data plus metadata (url, status_code, content_type)
 
     Raises:
-        Refused: the URL or extract_fields cannot be used
+        Refused: the URL, extract_fields or the page cannot be used
         Unavailable: the site did not deliver the page
     """
     fields = set(extract_fields or ["title", "text", "meta"])
@@ -54,34 +56,48 @@ async def scrape(url: str, extract_fields: list[str] | None = None) -> dict[str,
     resp = await fetch(url, _HEADERS)
     final_url = str(resp.url)  # links are relative to where the redirects ended
 
-    content_type = resp.headers.get("content-type", "")
+    return await in_worker(
+        _READER, resp, url=final_url, status_code=resp.status_code,
+        content_type=resp.headers.get("content-type", ""), fields=sorted(fields),
+    )
+
+
+def read(text: str, size: int, url: str, status_code: int, content_type: str, fields: list[str]) -> dict[str, Any]:
+    """The answer to scrape. Runs in the worker."""
     result: dict[str, Any] = {
-        "url":          final_url,
-        "status_code":  resp.status_code,
+        "url":          url,
+        "status_code":  status_code,
         "content_type": content_type,
     }
 
     if "text/html" not in content_type and "application/xhtml" not in content_type:
         result["warning"] = f"Non-HTML content type: {content_type}"
-        result["raw_text"] = resp.text[:2000]
+        result["raw_text"] = text[:2000]
         return result
 
-    soup = BeautifulSoup(resp.text, "html.parser")
+    with parsed(text) as page:
+        _extract(page, set(fields), url, result)
+    return result
+
+
+def _extract(page: Page, fields: set[str], final_url: str, result: dict[str, Any]) -> None:
+    soup = page.soup
 
     # Always include title
-    title_tag = soup.find("title")
-    result["title"] = title_tag.get_text(strip=True) if title_tag else ""
+    result["title"] = page.text(soup.find("title"))
 
     if "links" in fields:
         links = []
         for a in soup.find_all("a", href=True):
             href = a["href"].strip()
             if href and not href.startswith(("#", "javascript:", "mailto:", "tel:")):
-                abs_href = absolute_url(final_url, href)
+                abs_href = page.link(final_url, href)
                 if abs_href is None:
                     continue
-                links.append({"text": a.get_text(strip=True)[:120], "href": abs_href})
-        result["links"] = links[:100]
+                links.append({"text": page.text(a)[:120], "href": abs_href})
+                if len(links) == 100:
+                    break
+        result["links"] = links
 
     if "meta" in fields:
         meta = {}
@@ -96,20 +112,22 @@ async def scrape(url: str, extract_fields: list[str] | None = None) -> dict[str,
         headings = []
         for level in range(1, 7):
             for h in soup.find_all(f"h{level}"):
-                headings.append({"level": level, "text": h.get_text(strip=True)})
+                headings.append({"level": level, "text": page.text(h)})
         result["headings"] = headings
 
     if "images" in fields:
         images = []
         for img in soup.find_all("img", src=True):
-            src = absolute_url(final_url, img["src"])
+            src = page.link(final_url, img["src"])
             if src is None:
                 continue
             images.append({
                 "src": src,
                 "alt": img.get("alt", ""),
             })
-        result["images"] = images[:50]
+            if len(images) == 50:
+                break
+        result["images"] = images
 
     if "og_tags" in fields:
         og = {}
@@ -121,29 +139,18 @@ async def scrape(url: str, extract_fields: list[str] | None = None) -> dict[str,
         tables = []
         for tbl in soup.find_all("table"):
             rows = []
-            for tr in tbl.find_all("tr"):
-                cells = [td.get_text(strip=True) for td in tr.find_all(["td", "th"])]
+            for tr in page.find_inside(tbl, "tr"):
+                cells = [page.text(td) for td in page.find_inside(tr, "td", "th")]
                 if cells:
                     rows.append(cells)
             if rows:
                 tables.append(rows)
-        result["tables"] = tables[:10]
+                if len(tables) == 10:
+                    break
+        result["tables"] = tables
 
     if "structured_data" in fields:
-        scripts = soup.find_all("script", type="application/ld+json")
-        import json as _json
-        structured = []
-        for s in scripts:
-            try:
-                structured.append(_json.loads(s.string or "{}"))
-            except Exception:
-                pass
-        result["structured_data"] = structured
+        result["structured_data"] = page.structured_data()
 
     if "text" in fields:
-        # Last, because it takes the tree apart: strip scripts, styles, nav, footer
-        for tag in soup(["script", "style", "nav", "footer", "header", "noscript"]):
-            tag.decompose()
-        result["text"] = " ".join(soup.get_text(" ", strip=True).split())[:10000]
-
-    return result
+        result["text"] = page.body_text(10000, skip=("script", "style", "nav", "footer", "header", "noscript"))

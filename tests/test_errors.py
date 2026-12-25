@@ -62,6 +62,16 @@ class Failures(unittest.TestCase):
                     self.assertTrue(response.json()["error"])
                     self.assertIn(SECRET, logged)
 
+    def test_a_mistake_of_ours_in_the_worker_can_be_found_with_the_log(self):
+        self.upstream(lambda request: httpx.Response(200, html="<p>x", request=request))
+        for path in ("/api/scrape", "/api/seo-audit"):
+            module = self.server.scraper if path == "/api/scrape" else self.server.seo
+            with self.subTest(path), mock.patch.object(module, "_READER", "tests.stand_ins:our_mistake"):
+                response, logged = self.call(path)
+                self.assertEqual((response.status_code, response.json()), (500, {"error": "Internal error"}))
+                self.assertIn("KeyError: 'ours'", logged)
+                self.assertRegex(logged, r'stand_ins\.py", line \d+, in our_mistake')
+
     def test_backends_that_are_down_are_not_located_for_the_caller(self):
         for path in ("/api/generate-image", "/api/chat", "/api/generate-content"):
             with self.subTest(path):
