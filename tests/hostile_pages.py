@@ -45,6 +45,8 @@ PAGES = {
     "comments": lambda: fill("a<!---->"),
     "void tags, then end tags": lambda: "<br>" * (SIZE // 8) + "</p>" * (SIZE // 8),
     "JSON-LD lists": lambda: fill("[],", JSON_LD + "[", "0]</script>"),
+    # five bytes of answer for every byte of page: too large for the server to read
+    "control characters": lambda: "<title>" + "\x01" * (SIZE // 2 - 100) + "</title><h1>" + "\x01" * (SIZE // 2 - 100),
     # very long tokens
     "one word": lambda: fill("x"),
     "one address": lambda: fill("x", '<a href="', '">x</a>'),

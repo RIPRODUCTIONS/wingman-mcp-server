@@ -70,6 +70,8 @@ Scrape and SEO audit read pages of up to 5 MB, before and after decompression, a
 answers 400, a slower one 503; neither is charged. A page is read in a process of its own, for at most
 5 seconds and in at most 512 MB. One that takes more, or that has too many parts to be read within that (about 130,000
 table cells), also answers 400 and is not charged. Two pages are read at a time; further calls wait.
+When a process is over a limit it is killed, and the next call gets its turn at most 2 seconds later. Should the system take
+longer to end the process, there are more than two for that long. macOS and Windows have only the limit on time.
 
 ## x402 Payment
 

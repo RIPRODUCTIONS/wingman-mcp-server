@@ -4,6 +4,7 @@ Python knows many more codecs, and a site may name any of them: some are not for
 minute for 2 MB. Any other name is read as UTF-8, as an unknown one always was.
 """
 import codecs
+import email.message
 
 # Python's codec: the labels the standard gives that encoding. Left out are the standard's "replacement" labels
 # and x-user-defined, which stand for no real encoding.
@@ -54,7 +55,6 @@ _LABELS = {
 _CODECS = {label: codec for codec, labels in _LABELS.items() for label in labels.split()}
 
 
-
 def _python_name(charset: str) -> str | None:
     try:
         return codecs.lookup(charset).name
@@ -63,6 +63,13 @@ def _python_name(charset: str) -> str | None:
 
 
 _ALLOWED = {_python_name(name) for name in (*_CODECS, *_LABELS)} - {None}
+
+
+def named_in(content_type: str) -> str | None:
+    """The charset a Content-Type header names, if it does so near its start: early 3.12 takes seconds for 95 KB of semicolons."""
+    header = email.message.Message()
+    header["content-type"] = content_type[:1_000]
+    return header.get_content_charset()
 
 
 def codec_for(charset: str | None) -> str:
