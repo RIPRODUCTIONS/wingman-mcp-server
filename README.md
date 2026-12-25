@@ -13,8 +13,10 @@ This repo is the self-hosted server: a FastAPI app with five paid `/api/*` route
 
 **Status, 2026-12-24:** works on the testnet by default; all automated checks pass, with the facilitator, model and
 image services replaced by stand-ins. Chat and content need Ollama or LiteLLM, image generation needs ComfyUI.
-Using the hosted server at `agent.wingmanprotocol.com`, example calls, every error code and how to take real USDC:
-[docs/usage.md](docs/usage.md).
+Example calls, every error code, limits and how to take real USDC: [docs/usage.md](docs/usage.md).
+
+**Hosted, nothing to install:** `POST https://agent.wingmanprotocol.com/v1/web_read`, $0.002 per call with x402, no
+account or API key. [How to pay and connect](docs/usage.md#pay-per-call-with-x402-no-account-no-api-key).
 
 ## Run
 
@@ -41,6 +43,9 @@ python -m unittest discover -s tests
 curl -O https://raw.githubusercontent.com/RIPRODUCTIONS/wingman-mcp-server/main/docker-compose.yml
 docker compose up -d --build     # builds the main branch from GitHub; run it again to update
 ```
+
+It starts on the testnet with payments on, so every `/api/*` call must carry an x402 payment. `REQUIRE_PAYMENT=false`
+makes a free test server; with `NETWORK=base` the server refuses to start that way.
 
 The `wingman-data` volume holds the receiving wallet and the request log. Back it up; `docker compose down -v` deletes it.
 

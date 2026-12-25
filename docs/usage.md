@@ -35,7 +35,7 @@ curl -X POST https://agent.wingmanprotocol.com/mcp \
 
 ## Call your own copy
 
-Start it free on the testnet, from the folder holding `docker-compose.yml` (see the [README](../README.md#run)):
+Start it free on the testnet, from the folder holding `docker-compose.yml` (see the [README](../README.md#deploy)):
 
 ```bash
 REQUIRE_PAYMENT=false docker compose up -d
@@ -65,6 +65,9 @@ With payments on, the same calls answer 402 until they carry a payment:
 | 409 | `payment_in_use` | A call with this payment is still running. Wait for its answer |
 | 422 | `invalid_request` | Change what `error` names; `example_body` is a body that works |
 | 503 | `payments_unavailable` | Wait for `Retry-After`. On your own copy, check that `FACILITATOR_URL` supports your `NETWORK` |
+
+Scrape and SEO audit read pages of up to 5 MB, before and after decompression, and wait at most 60 seconds. A larger page
+answers 400, a slower one 503; neither is charged.
 
 ## x402 Payment
 
