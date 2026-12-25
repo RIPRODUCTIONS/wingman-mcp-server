@@ -11,7 +11,7 @@ import re
 from typing import Any
 
 from .errors import Refused
-from .fetch import absolute_url, fetch
+from .fetch import fetch
 from .page import Page, parsed
 
 _HEADERS = {
@@ -81,7 +81,7 @@ def _extract(page: Page, fields: set[str], final_url: str, result: dict[str, Any
         for a in soup.find_all("a", href=True):
             href = a["href"].strip()
             if href and not href.startswith(("#", "javascript:", "mailto:", "tel:")):
-                abs_href = absolute_url(final_url, href)
+                abs_href = page.link(final_url, href)
                 if abs_href is None:
                     continue
                 links.append({"text": page.text(a)[:120], "href": abs_href})
@@ -108,7 +108,7 @@ def _extract(page: Page, fields: set[str], final_url: str, result: dict[str, Any
     if "images" in fields:
         images = []
         for img in soup.find_all("img", src=True):
-            src = absolute_url(final_url, img["src"])
+            src = page.link(final_url, img["src"])
             if src is None:
                 continue
             images.append({

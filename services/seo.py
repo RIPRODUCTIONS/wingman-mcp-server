@@ -18,7 +18,7 @@ import time
 from typing import Any
 from urllib.parse import urlparse
 
-from .fetch import absolute_url, fetch
+from .fetch import fetch
 from .page import Page, parsed
 
 _HEADERS = {
@@ -180,10 +180,9 @@ def _report(
         href = a.get("href", "").strip()
         if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
             continue
-        abs_href = absolute_url(final_url, href)
+        abs_href = page.link(final_url, href)
         if abs_href is None:
             continue
-        page.charge(len(abs_href))  # as long as the page's own address, for every link
         rel = a.get("rel", [])
         if isinstance(rel, str):
             rel = rel.split()

@@ -16,6 +16,7 @@ from bs4.builder._htmlparser import BeautifulSoupHTMLParser, HTMLParserTreeBuild
 from bs4.element import NavigableString, PageElement, Tag
 
 from .errors import Refused
+from .fetch import absolute_url
 
 # What one of each takes in the tree, in bytes: measured on Python 3.12 and rounded up.
 TAG, STRING, ATTRIBUTE = 700, 400, 300
@@ -158,10 +159,14 @@ class Page:
         parts = []
         for node in self._inside(tag):
             if _is_text(node, tag):
-                part = node.strip()
-                self.charge(len(part))
-                parts.append(part)
+                self.charge(len(node))  # not what strip() leaves: it looks through all the white space
+                parts.append(node.strip())
         return "".join(parts)
+
+    def link(self, base: str, href: str) -> str | None:
+        """absolute_url(base, href). Each call takes the whole base apart, however short the result."""
+        self.charge(len(base) + len(href))
+        return absolute_url(base, href)
 
     def find_inside(self, tag: Tag, *names: str) -> list[Tag]:
         """The same as tag.find_all(names)."""

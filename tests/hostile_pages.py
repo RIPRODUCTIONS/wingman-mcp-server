@@ -52,6 +52,16 @@ PAGES = {
     "short words": lambda: fill("ab "),
     # small links on a page whose own address is long
     "a long page address": lambda: fill("<a href=b></a>"),
+    "a page address of slashes": lambda: "<a href=b></a>" * 95_000,  # few enough to be parsed
+    "broken links, address of slashes": lambda: "<a href=b//[></a><a href=//[></a>" * 47_000,
+    # white space, looked through again for every heading around it
+    "spaces in nested headings": lambda: fill(" ", "<h1>" * 1_900),
+    "wide spaces in nested headings": lambda: "<h1>" * 1_900 + "\u2003" * (SIZE // 3 - 3_000),
+}
+ADDRESSES = {  # where the page is redirected to first
+    "a long page address": "/" + "p" * 60_000 + "/",
+    "a page address of slashes": "/a" + "/" * 60_000 + "x",
+    "broken links, address of slashes": "/a" + "/" * 60_000 + "x",
 }
 
 
@@ -64,8 +74,8 @@ def measure(name, service):
     body = gzip.compress(PAGES[name]().encode())
 
     def page(request):
-        if name == "a long page address" and request.url.path == "/":
-            return httpx.Response(302, headers={"location": "/" + "p" * 60_000 + "/"}, request=request)
+        if name in ADDRESSES and request.url.path == "/":
+            return httpx.Response(302, headers={"location": ADDRESSES[name]}, request=request)
         return httpx.Response(200, headers={"content-type": "text/html", "content-encoding": "gzip"},
                               stream=httpx.ByteStream(body), request=request)
 
