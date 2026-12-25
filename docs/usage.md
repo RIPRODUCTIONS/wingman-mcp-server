@@ -35,7 +35,7 @@ curl -X POST https://agent.wingmanprotocol.com/mcp \
 
 ## Call your own copy
 
-Start it on the testnet, where payments are off, from the folder holding `docker-compose.yml` (see the [README](../README.md#deploy)):
+Start it on the testnet, where payments are off and only this machine can call it, from the folder holding `docker-compose.yml` (see the [README](../README.md#deploy)):
 
 ```bash
 docker compose up -d
@@ -72,6 +72,22 @@ answers 400, a slower one 503; neither is charged. A page is read in a process o
 table cells), also answers 400 and is not charged. Two pages are read at a time; further calls wait.
 When a process is over a limit it is killed, and the next call gets its turn at most 2 seconds later. Should the system take
 longer to end the process, there are more than two for that long. macOS and Windows have only the limit on time.
+
+### Limits on calls
+
+These hold with payments on and off. A refused call is never charged.
+
+| Limit | Default | Setting | Answer over it |
+|---|---|---|---|
+| Calls running at once from one address (IPv6: one /64 network) | 4 | `MAX_CALLS_PER_CALLER` | 429, `too_many_calls`, `Retry-After` |
+| Calls running at once in total | 8 | `MAX_CALLS` | 429, `too_many_calls`, `Retry-After` |
+| `messages` of a chat, as JSON | 32,000 characters | `MAX_CHAT_CHARACTERS` | 413 |
+| Whole request | 64,000 bytes and 12 for each allowed chat character | | 413, `body_too_large` |
+| Time for the request to arrive | 20 seconds | | 408, `body_too_slow` |
+| `model` of a chat | the default model only | `DEFAULT_LLM_MODEL`, `CHAT_MODELS` | 400, names the models on offer |
+
+Behind a reverse proxy, or when Docker hides the callers' addresses, all callers count as one: set
+`MAX_CALLS_PER_CALLER` as high as `MAX_CALLS`. Each server process counts for itself; the Docker image runs one.
 
 ## x402 Payment
 

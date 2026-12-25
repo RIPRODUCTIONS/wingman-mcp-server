@@ -3,11 +3,15 @@
 import importlib
 import importlib.util
 import os
+import socket
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 from unittest import mock
 
+import uvicorn
 from fastapi.testclient import TestClient
 from x402.schemas import SettleResponse, SupportedKind, SupportedResponse, VerifyResponse
 
@@ -97,3 +101,24 @@ def start(test_case, facilitator, **settings):
     client.__enter__()
     cleanup(client.__exit__, None, None, None)
     return server, client
+
+
+def serve(test_case, server):
+    """Run an app that start() has loaded under uvicorn, on a real port of this machine. Returns the port."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    running = uvicorn.Server(uvicorn.Config(server.app, lifespan="off", log_config=None))
+    thread = threading.Thread(target=running.run, args=([listener],), daemon=True)
+    thread.start()
+
+    def stop():
+        running.should_exit = running.force_exit = True
+        thread.join(10)
+        listener.close()
+
+    test_case.addCleanup(stop)
+    deadline = time.monotonic() + 10
+    while not running.started:
+        if time.monotonic() > deadline:
+            raise RuntimeError("uvicorn did not start")
+        time.sleep(0.01)
+    return listener.getsockname()[1]

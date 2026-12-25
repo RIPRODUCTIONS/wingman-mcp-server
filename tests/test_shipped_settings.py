@@ -17,7 +17,18 @@ COMPOSE = (ROOT / "docker-compose.yml").read_text()
 def compose_environment(**env):
     """The settings docker-compose.yml gives the server when `env` is all the host has set."""
     lines = re.findall(r"^      - ([A-Z_]+)=(.*)$", COMPOSE, re.M)
-    return {name: re.sub(r"\$\{(\w+):-([^}]*)\}", lambda m: env.get(m[1]) or m[2], value) for name, value in lines}
+    return {name: filled(value, **env) for name, value in lines}
+
+
+def filled(value, **env):
+    """${NAME:-other} and ${NAME-other} as compose reads them: the second keeps a NAME that is set but empty."""
+    return re.sub(r"\$\{(\w+)(:?)-([^}]*)\}",
+                  lambda m: m[3] if env.get(m[1]) is None or (m[2] and not env[m[1]]) else env[m[1]], value)
+
+
+def ports(**env):
+    block = re.search(r"^    ports:\n((?:      .*\n)+)", COMPOSE, re.M)[1]
+    return [filled(port, **env) for port in re.findall(r'^      - "?([^"\n]+)"?$', block, re.M)]
 
 
 class ShippedSettings(unittest.TestCase):
@@ -34,6 +45,32 @@ class ShippedSettings(unittest.TestCase):
         shipped = dotenv_values(stream=io.StringIO((ROOT / ".env.example").read_text()))
         cfg = load_config(**shipped)
         self.assertEqual((cfg.NETWORK, cfg.REQUIRE_PAYMENT), ("base-sepolia", False))
+
+    def test_only_this_machine_can_reach_a_shipped_copy_until_it_is_opened(self):
+        self.assertEqual(ports(), ["127.0.0.1:8402:8402"])
+        self.assertEqual(ports(BIND_ADDRESS=""), ["127.0.0.1:8402:8402"])
+        self.assertEqual(ports(BIND_ADDRESS="0.0.0.0"), ["0.0.0.0:8402:8402"])
+        example = dotenv_values(stream=io.StringIO((ROOT / ".env.example").read_text()))
+        self.assertEqual(ports(**example), ["127.0.0.1:8402:8402"])
+
+    def test_an_empty_or_mistyped_value_does_not_switch_payments_off(self):
+        for value in ("", "flase"):
+            with self.subTest(value):
+                self.assertTrue(load_config(**compose_environment(REQUIRE_PAYMENT=value)).REQUIRE_PAYMENT)
+
+    def test_the_limits_of_a_shipped_copy_are_the_ones_in_the_docs(self):
+        example = dotenv_values(stream=io.StringIO((ROOT / ".env.example").read_text()))
+        for settings in (compose_environment(), example):
+            cfg = load_config(**settings)
+            self.assertEqual((cfg.MAX_CALLS, cfg.MAX_CALLS_PER_CALLER, cfg.MAX_CHAT_CHARACTERS), (8, 4, 32_000))
+            self.assertEqual(cfg.CHAT_MODELS, ("llama3.1:8b",))
+        cfg = load_config(**compose_environment(MAX_CALLS="3", CHAT_MODELS="a:1, b", DEFAULT_LLM_MODEL="b"))
+        self.assertEqual((cfg.MAX_CALLS, cfg.DEFAULT_LLM_MODEL, cfg.CHAT_MODELS), (3, "b", ("b", "a:1")))
+
+    def test_a_limit_that_is_no_number_refuses_to_start(self):
+        for value in ("0", "-1", "many", "1.5"):
+            with self.subTest(value), self.assertRaisesRegex(RuntimeError, "MAX_CALLS="):
+                load_config(MAX_CALLS=value)
 
     def test_one_setting_switches_payments_on(self):
         for network in ("base-sepolia", "base"):
@@ -55,7 +92,7 @@ class ShippedSettings(unittest.TestCase):
                 self.assertEqual(response.status_code, status)
 
     def test_the_log_says_at_every_start_whether_payments_are_on(self):
-        for value, level, words in (("false", "WARNING", "off, every /api/* call is free"), ("true", "INFO", "on, every")):
+        for value, level, words in (("false", "WARNING", "off, anyone who can reach this server"), ("true", "INFO", "on, every")):
             with self.subTest(value), self.assertLogs("mcp_server", "INFO") as logs:
                 start(self, StubFacilitator(), REQUIRE_PAYMENT=value)
             said = [(record.levelname, record.getMessage()) for record in logs.records if "Payments:" in record.getMessage()]

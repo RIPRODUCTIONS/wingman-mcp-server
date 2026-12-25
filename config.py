@@ -63,7 +63,27 @@ LITELLM_URL:  str = os.environ.get("LITELLM_URL",  "http://localhost:4000")
 # Default LLM model.
 # LiteLLM proxy uses "llama3.1-8b" (no colon); Ollama native uses "llama3.1:8b".
 # The llm service handles the mapping automatically.
-DEFAULT_LLM_MODEL: str = os.environ.get("DEFAULT_LLM_MODEL", "llama3.1:8b")
+DEFAULT_LLM_MODEL: str = os.environ.get("DEFAULT_LLM_MODEL") or "llama3.1:8b"
+
+# The models a chat call may name, separated by commas. The default model always belongs to them.
+CHAT_MODELS: tuple[str, ...] = tuple(dict.fromkeys(
+    [DEFAULT_LLM_MODEL, *filter(None, (name.strip() for name in os.environ.get("CHAT_MODELS", "").split(",")))]
+))
+
+
+# ---------------------------------------------------------------------------
+# Limits on /api/* calls. They hold with payments on and off.
+# ---------------------------------------------------------------------------
+def _at_least_one(name: str, default: int) -> int:
+    text = os.environ.get(name, "").strip() or str(default)
+    if not text.isascii() or not text.isdigit() or int(text) < 1:
+        raise RuntimeError(f"{name}={text!r}: use a whole number of 1 or more.")
+    return int(text)
+
+
+MAX_CALLS: int = _at_least_one("MAX_CALLS", 8)                        # running at once, all callers together
+MAX_CALLS_PER_CALLER: int = _at_least_one("MAX_CALLS_PER_CALLER", 4)  # running at once from one address
+MAX_CHAT_CHARACTERS: int = _at_least_one("MAX_CHAT_CHARACTERS", 32_000)  # of `messages`, written as JSON
 
 # ---------------------------------------------------------------------------
 # ComfyUI model filenames (confirmed from disk)

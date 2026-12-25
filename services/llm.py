@@ -6,10 +6,12 @@ any Ollama model. We hit it first; if down, fall back to Ollama directly.
 
 Returns: ChatCompletion-style response dict.
 """
+import json
+
 import httpx
 
 from .. import config
-from .errors import Unavailable
+from .errors import Refused, Unavailable
 
 # The model service's way of saying the request itself is wrong: unknown model, malformed messages.
 _REQUEST_REFUSED = (400, 404, 422)
@@ -18,6 +20,34 @@ _REQUEST_REFUSED = (400, 404, 422)
 def _failed(name: str, e: httpx.HTTPStatusError) -> Unavailable:
     code = "llm_refused" if e.response.status_code in _REQUEST_REFUSED else "llm_failed"
     return Unavailable(code, f"{name} error {e.response.status_code}: {e.response.text[:200]}")
+
+
+def _plain(model: str) -> str:
+    """The name without a provider prefix and with LiteLLM's "-" for Ollama's ":"."""
+    return model.split("/")[-1].replace(":", "-")
+
+
+def _offered(model: str | None) -> str:
+    """The model to use for what the caller named, always one of the owner's list."""
+    if not model:
+        return config.DEFAULT_LLM_MODEL
+    for name in config.CHAT_MODELS:
+        if model == name:
+            return name
+    for name in config.CHAT_MODELS:
+        if _plain(model) == _plain(name):  # the other spelling of the same model
+            return name
+    raise Refused("bad_model", f"model {model[:200]!r} is not in CHAT_MODELS", public=(
+        f"This server does not offer that model. Leave `model` out, or use one of: {', '.join(config.CHAT_MODELS)}."))
+
+
+def check_size(messages: list[dict]) -> None:
+    """Raises Refused when a caller's messages are longer than the owner allows."""
+    size = len(json.dumps(messages, ensure_ascii=False))
+    if size > config.MAX_CHAT_CHARACTERS:
+        raise Refused("messages_too_long", f"messages: {size} characters", public=(
+            f"`messages` is {size} characters long as JSON; this server takes {config.MAX_CHAT_CHARACTERS}. "
+            "Send fewer or shorter messages."))
 
 
 async def chat(
@@ -30,25 +60,22 @@ async def chat(
 
     Args:
         messages:   List of {"role": ..., "content": ...} dicts
-        model:      Model name. Defaults to DEFAULT_LLM_MODEL from config.
+        model:      One of config.CHAT_MODELS. Defaults to DEFAULT_LLM_MODEL.
         max_tokens: Max output tokens.
 
     Returns:
         OpenAI-compatible response dict
 
     Raises:
+        Refused: the model is not offered
         Unavailable: Neither LiteLLM nor Ollama gave an answer
     """
-    model = model or config.DEFAULT_LLM_MODEL
+    model = _offered(model)
 
     # LiteLLM proxy uses model IDs without colons (e.g. "llama3.1-8b").
     # Ollama native API uses colons (e.g. "llama3.1:8b").
-    # Map: strip provider prefix if present, then convert ":" to "-" for LiteLLM.
-    base_model = model.split("/")[-1] if "/" in model else model
-    litellm_model = base_model.replace(":", "-")
-
     payload = {
-        "model":      litellm_model,
+        "model":      _plain(model),
         "messages":   messages,
         "max_tokens": max_tokens,
         "stream":     False,
