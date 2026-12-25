@@ -1,4 +1,7 @@
-"""Fetches the page a caller named, for scrape and seo-audit: public hosts only, bounded in size and time."""
+"""Fetches the page a caller named, for scrape and seo-audit: public hosts only, bounded in size and time.
+
+What comes back are the bytes as sent. Only services/worker.py looks inside them.
+"""
 import asyncio
 import zlib
 from urllib.parse import urljoin, urlparse
@@ -15,8 +18,15 @@ _WIRE_HEADERS = (b"content-encoding", b"content-length", b"transfer-encoding")
 _COMPRESSIONS = ("gzip", "x-gzip", "deflate", "br", "zstd", "compress", "x-compress")
 
 
+def decompress(data: bytes, encoding: str) -> bytes:
+    """data without its Content-Encoding. Refused past MAX_BYTES, however far it would expand."""
+    body = _decompress(data, encoding)
+    if len(body) > MAX_BYTES:
+        raise Refused("page_too_large", f"The page expands to more than {MAX_BYTES} bytes")
+    return body
+
+
 def _decompress(data: bytes, encoding: str) -> bytes:
-    """data without its Content-Encoding, stopping just past MAX_BYTES however far it would expand."""
     # Some servers put a charset or "none" here: a name that is no compression says nothing about the body.
     names = [n for n in (part.strip().lower() for part in encoding.split(",")) if n in _COMPRESSIONS]
     if not names or not data:
@@ -33,7 +43,7 @@ def _decompress(data: bytes, encoding: str) -> bytes:
 
 
 class _BoundedTransport(PublicOnlyTransport):
-    """Reads each body here, before httpx sees it.
+    """Reads each body here, before httpx sees it, and hands it on still compressed.
 
     httpx decompresses a whole network chunk at once, so a few hundred bytes can become a gigabyte
     before anyone can count them, and it reads the body of every redirect by itself.
@@ -49,18 +59,16 @@ class _BoundedTransport(PublicOnlyTransport):
                     break
         finally:
             await resp.aclose()
-        body = bytes(raw)
-        if len(body) <= MAX_BYTES:
-            body = _decompress(body, resp.headers.get("content-encoding", ""))
-        if len(body) > MAX_BYTES:
+        if len(raw) > MAX_BYTES:
             raise Refused("page_too_large", f"{str(request.url)!r} sent more than {MAX_BYTES} bytes")
         # As bytes: a header may hold any of them, and httpx encodes text headers as ASCII only.
         headers = [(k, v) for k, v in resp.headers.raw if k.lower() not in _WIRE_HEADERS]
-        return httpx.Response(resp.status_code, headers=headers, content=body, extensions=resp.extensions)
+        extensions = {**resp.extensions, "content_encoding": resp.headers.get("content-encoding", "")}
+        return httpx.Response(resp.status_code, headers=headers, content=bytes(raw), extensions=extensions)
 
 
 async def fetch(url: str, headers: dict[str, str]) -> httpx.Response:
-    """GET url, following redirects, with the whole body read. Raises Refused or Unavailable."""
+    """GET url, following redirects. The body is as sent: services/worker.py unpacks it. Raises Refused or Unavailable."""
     try:
         parsed = urlparse(url)
         usable = parsed.scheme in ("http", "https") and bool(parsed.hostname)
@@ -75,7 +83,7 @@ async def fetch(url: str, headers: dict[str, str]) -> httpx.Response:
             follow_redirects=True,
             max_redirects=MAX_REDIRECTS,
             timeout=20.0,
-            headers={**headers, "Accept-Encoding": "gzip, deflate"},  # what _decompress reads
+            headers={**headers, "Accept-Encoding": "gzip, deflate"},  # what decompress reads
             transport=_BoundedTransport(),
         ) as client:
             return await client.get(url)
