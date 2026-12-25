@@ -54,7 +54,10 @@ async def lifespan(app: FastAPI):
     log.info("=== x402 MCP Server ===")
     log.info("Wallet:        %s", address)
     log.info("Network:       %s", config.NETWORK)
-    log.info("Payment gate:  %s", config.REQUIRE_PAYMENT)
+    if config.REQUIRE_PAYMENT:
+        log.info("Payments:      on, every /api/* call pays")
+    else:
+        log.warning("Payments:      off, every /api/* call is free. REQUIRE_PAYMENT=true switches them on")
     log.info("Facilitator:   %s", config.FACILITATOR_URL)
     for svc, price in config.PRICES.items():
         log.info("  %-20s %s", svc, price)

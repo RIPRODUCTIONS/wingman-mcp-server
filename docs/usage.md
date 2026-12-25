@@ -35,10 +35,10 @@ curl -X POST https://agent.wingmanprotocol.com/mcp \
 
 ## Call your own copy
 
-Start it free on the testnet, from the folder holding `docker-compose.yml` (see the [README](../README.md#deploy)):
+Start it on the testnet, where payments are off, from the folder holding `docker-compose.yml` (see the [README](../README.md#deploy)):
 
 ```bash
-REQUIRE_PAYMENT=false docker compose up -d
+docker compose up -d
 
 # Routes, prices and an example body for each
 curl http://localhost:8402/.well-known/x402
@@ -54,7 +54,7 @@ curl -X POST http://localhost:8402/api/chat \
   -d '{"messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
-With payments on, the same calls answer 402 until they carry a payment:
+With payments on (`REQUIRE_PAYMENT=true`), the same calls answer 402 until they carry a payment:
 
 | Status | `error_code` | What to do |
 |---|---|---|
@@ -79,7 +79,7 @@ All endpoints accept x402 payments in USDC on Base L2. The `/.well-known/x402` e
 
 ## Taking real USDC
 
-To take real USDC, set `NETWORK=base` and point
+To take real USDC, set `REQUIRE_PAYMENT=true` and `NETWORK=base`, and point
 `FACILITATOR_URL` at an x402 v2 facilitator that supports Base (`eip155:8453`) and needs no API key, because this
 server sends none; with the default, paid calls on Base answer 503. `https://facilitator.payai.network` is one: a real
 0.002 USDC chat call settled through it on 2026-12-23. To be paid at your own wallet, set `WALLET_ADDRESS`; the server

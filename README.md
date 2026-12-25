@@ -44,8 +44,12 @@ curl -O https://raw.githubusercontent.com/RIPRODUCTIONS/wingman-mcp-server/main/
 docker compose up -d --build     # builds the main branch from GitHub; run it again to update
 ```
 
-It starts on the testnet with payments on, so every `/api/*` call must carry an x402 payment. `REQUIRE_PAYMENT=false`
-makes a free test server; with `NETWORK=base` the server refuses to start that way.
+It starts on the testnet with payments off: every `/api/*` call is free.
+
+**Switch payments on:** put `REQUIRE_PAYMENT=true` in a file `.env` next to `docker-compose.yml` and run
+`docker compose up -d`. Try it on the testnet first, then [take real USDC](docs/usage.md#taking-real-usdc).
+
+Already running a copy? [CHANGELOG.md](CHANGELOG.md) says what changes for you.
 
 The `wingman-data` volume holds the receiving wallet and the request log. Back it up; `docker compose down -v` deletes it.
 

@@ -11,9 +11,9 @@ services:
       - NETWORK=${NETWORK:-base-sepolia}
       # Checks and settles payments. The default serves testnets only, so NETWORK=base needs another one.
       - FACILITATOR_URL=${FACILITATOR_URL:-https://x402.org/facilitator}
-      # Every /api/* call pays via x402 before it runs. Set "false" for a free test
-      # server; that is only allowed with NETWORK=base-sepolia, anything else refuses to start.
-      - REQUIRE_PAYMENT=${REQUIRE_PAYMENT:-true}
+      # Payments are off: every /api/* call is free. To switch them on, put REQUIRE_PAYMENT=true in a file .env next
+      # to this one, first with NETWORK=base-sepolia. NETWORK=base refuses to start while they are off.
+      - REQUIRE_PAYMENT=${REQUIRE_PAYMENT:-false}
       # The wallet to be paid at (address only, no private key). Empty = one is made in the data volume.
       - WALLET_ADDRESS=${WALLET_ADDRESS:-}
       # Optional: chat and image endpoints need these backends reachable.
