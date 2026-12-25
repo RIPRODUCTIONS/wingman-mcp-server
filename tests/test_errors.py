@@ -126,7 +126,7 @@ class Failures(unittest.TestCase):
                 self.assertLessEqual(set(allowed), named)
 
     def test_a_url_that_cannot_be_fetched_is_a_400_that_says_so(self):
-        for url in ("ftp://a.example/", "http://a.example:99999/", "http://[bad/", "https:///path"):
+        for url in ("ftp://a.example/", "http://a.example:99999/", "http://[bad/", "https:///path", f"http://{'a' * 70}.example/"):
             for path in ("/api/scrape", "/api/seo-audit"):
                 with self.subTest(path, url=url):
                     response, _ = self.call(path, {"url": url})

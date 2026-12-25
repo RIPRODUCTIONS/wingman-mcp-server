@@ -81,6 +81,8 @@ async def _resolve_public(host: str, port: int) -> list[str]:
         infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as e:
         raise httpx.ConnectError(f"cannot resolve {host}: {e}") from e
+    except UnicodeError as e:  # an empty or overlong label: no such name can exist
+        raise Refused("bad_url", f"{host!r} is not a host name: {e}") from e
     addresses: list[str] = []
     for *_, sockaddr in infos:
         address = sockaddr[0]

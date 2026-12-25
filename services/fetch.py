@@ -11,12 +11,14 @@ from .netguard import MAX_REDIRECTS, PublicOnlyTransport
 MAX_BYTES = 5_000_000  # as sent and after decompression; errors.MESSAGES names this limit to the caller
 TOTAL_SECONDS = 60.0   # httpx's own timeout restarts with every chunk, so a slow drip would never end
 
-_WIRE_HEADERS = ("content-encoding", "content-length", "transfer-encoding")
+_WIRE_HEADERS = (b"content-encoding", b"content-length", b"transfer-encoding")
+_COMPRESSIONS = ("gzip", "x-gzip", "deflate", "br", "zstd", "compress", "x-compress")
 
 
 def _decompress(data: bytes, encoding: str) -> bytes:
     """data without its Content-Encoding, stopping just past MAX_BYTES however far it would expand."""
-    names = [n for n in (part.strip().lower() for part in encoding.split(",")) if n and n != "identity"]
+    # Some servers put a charset or "none" here: a name that is no compression says nothing about the body.
+    names = [n for n in (part.strip().lower() for part in encoding.split(",")) if n in _COMPRESSIONS]
     if not names or not data:
         return data
     if len(names) > 1 or names[0] not in ("gzip", "x-gzip", "deflate"):
@@ -52,7 +54,8 @@ class _BoundedTransport(PublicOnlyTransport):
             body = _decompress(body, resp.headers.get("content-encoding", ""))
         if len(body) > MAX_BYTES:
             raise Refused("page_too_large", f"{str(request.url)!r} sent more than {MAX_BYTES} bytes")
-        headers = [(k, v) for k, v in resp.headers.multi_items() if k.lower() not in _WIRE_HEADERS]
+        # As bytes: a header may hold any of them, and httpx encodes text headers as ASCII only.
+        headers = [(k, v) for k, v in resp.headers.raw if k.lower() not in _WIRE_HEADERS]
         return httpx.Response(resp.status_code, headers=headers, content=body, extensions=resp.extensions)
 
 
@@ -78,7 +81,7 @@ async def fetch(url: str, headers: dict[str, str]) -> httpx.Response:
             return await client.get(url)
     except (Refused, Unavailable):
         raise
-    except (httpx.InvalidURL, ValueError) as e:
+    except httpx.InvalidURL as e:
         raise Refused("bad_url", f"{url!r}: {e!r}") from e
     except httpx.ConnectError as e:
         raise Unavailable("site_unreachable", f"Could not connect to {url!r}: {e}") from e
@@ -88,6 +91,8 @@ async def fetch(url: str, headers: dict[str, str]) -> httpx.Response:
         raise Unavailable("site_timeout", f"Request to {url!r} timed out: {e!r}") from e
     except httpx.HTTPError as e:
         raise Unavailable("site_failed", f"Fetching {url!r} failed: {e!r}") from e
+    except ValueError as e:  # the URL was usable, so this is about the answer: do not blame the caller
+        raise Unavailable("site_failed", f"The answer from {url!r} could not be handled: {e!r}") from e
 
 
 def absolute_url(base: str, href: str) -> str | None:

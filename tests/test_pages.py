@@ -67,6 +67,42 @@ class Reading(unittest.IsolatedAsyncioTestCase):
         with net(**{"a.example": page}):
             self.assertEqual((await scraper.scrape("https://a.example/"))["title"], "caf\u00e9")
 
+    async def test_a_header_that_is_not_ascii_does_not_refuse_the_page(self):
+        """wordpress.org sends `x-olaf: \u26c4`."""
+        for name, fetch in FETCHERS.items():
+            for value in ("\u26c4".encode(), "Caf\u00e9".encode("latin-1")):
+                def page(request, value=value):
+                    headers = [(b"content-type", b"text/html"), (b"x-olaf", value), (b"set-cookie", b"city=" + value)]
+                    return httpx.Response(200, headers=headers, stream=httpx.ByteStream(PAGE.encode()), request=request)
+
+                with self.subTest(name, value=value), net(**{"a.example": page}):
+                    result = await fetch("https://a.example/")
+                    self.assertEqual(result.get("title") or result["metadata"]["title"], "T")
+
+    async def test_a_redirect_to_an_address_that_is_not_ascii_is_followed(self):
+        def page(request):
+            if request.url.path == "/":
+                return httpx.Response(302, headers=[(b"location", "/plain?q=caf\u00e9".encode())], request=request)
+            return _html(PAGE.encode())(request)
+
+        for name, fetch in FETCHERS.items():
+            with self.subTest(name), net(**{"a.example": page}):
+                self.assertEqual((await fetch("https://a.example/"))["url"], "https://a.example/plain?q=caf%C3%A9")
+
+    async def test_a_content_encoding_that_is_no_compression_is_ignored(self):
+        for label in ("UTF-8", "none", "identity"):
+            with self.subTest(label), net(**{"a.example": _html(PAGE.encode(), **{"content-encoding": label})}):
+                self.assertEqual((await scraper.scrape("https://a.example/"))["title"], "T")
+
+    async def test_a_fault_in_handling_the_answer_is_not_blamed_on_the_url(self):
+        def broken(request):
+            raise ValueError("something of ours")
+
+        for name, fetch in FETCHERS.items():
+            with self.subTest(name), net(**{"a.example": broken}), self.assertRaises(RuntimeError) as caught:
+                await fetch("https://a.example/")
+            self.assertEqual(caught.exception.code, "site_failed")
+
 
 class Limits(unittest.IsolatedAsyncioTestCase):
     async def test_an_endless_page_is_cut_off(self):
