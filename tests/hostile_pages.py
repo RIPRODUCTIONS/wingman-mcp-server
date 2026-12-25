@@ -10,7 +10,6 @@ import json
 import resource
 import signal
 import sys
-import time
 from pathlib import Path
 
 SIZE = 4_990_000
@@ -88,7 +87,7 @@ def measure(name, service):
 
     signal.signal(signal.SIGPROF, give_up)
     signal.setitimer(signal.ITIMER_PROF, SECONDS)
-    started = time.process_time()
+    started = sum(u.ru_utime + u.ru_stime for u in map(resource.getrusage, (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)))
     try:
         with FakeNet(dns={"a.example": ["93.184.216.34"]}, pages={"a.example": page}):
             if service == "scrape":
@@ -99,9 +98,12 @@ def measure(name, service):
     except Exception as e:
         outcome = getattr(e, "code", type(e).__name__)
     signal.setitimer(signal.ITIMER_PROF, 0)
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss  # KB on Linux, bytes on macOS
+    # The services read the page in a process of their own, so both count.
+    used = [resource.getrusage(who) for who in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)]
+    peak = max(u.ru_maxrss for u in used)  # KB on Linux, bytes on macOS
+    total = sum(u.ru_utime + u.ru_stime for u in used)
     return {"page": name, "service": service, "sent": len(body), "outcome": outcome,
-            "seconds": round(time.process_time() - started, 2),
+            "seconds": round(total - started, 2),
             "peak_mb": peak // (1_000_000 if sys.platform == "darwin" else 1_000)}
 
 

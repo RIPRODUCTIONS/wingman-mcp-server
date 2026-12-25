@@ -53,7 +53,7 @@ class HostilePages(unittest.TestCase):
     def test_the_caller_is_told_why(self):
         with self.assertRaises(errors.Refused) as caught, parsed("<b>" * 1_000_000):
             pass
-        self.assertIn("more elements", errors.public_message(caught.exception, 400))
+        self.assertIn("more time or memory", errors.public_message(caught.exception, 400))
 
 
 class OrdinaryPages(unittest.TestCase):

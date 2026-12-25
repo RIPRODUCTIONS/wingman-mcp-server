@@ -13,6 +13,9 @@ from typing import Any
 from .errors import Refused
 from .fetch import fetch
 from .page import Page, parsed
+from .worker import in_worker
+
+_READER = "services.scraper:read"
 
 _HEADERS = {
     "User-Agent": (
@@ -53,20 +56,27 @@ async def scrape(url: str, extract_fields: list[str] | None = None) -> dict[str,
     resp = await fetch(url, _HEADERS)
     final_url = str(resp.url)  # links are relative to where the redirects ended
 
-    content_type = resp.headers.get("content-type", "")
+    return await in_worker(
+        _READER, resp, url=final_url, status_code=resp.status_code,
+        content_type=resp.headers.get("content-type", ""), fields=sorted(fields),
+    )
+
+
+def read(text: str, size: int, url: str, status_code: int, content_type: str, fields: list[str]) -> dict[str, Any]:
+    """The answer to scrape. Runs in the worker."""
     result: dict[str, Any] = {
-        "url":          final_url,
-        "status_code":  resp.status_code,
+        "url":          url,
+        "status_code":  status_code,
         "content_type": content_type,
     }
 
     if "text/html" not in content_type and "application/xhtml" not in content_type:
         result["warning"] = f"Non-HTML content type: {content_type}"
-        result["raw_text"] = resp.text[:2000]
+        result["raw_text"] = text[:2000]
         return result
 
-    with parsed(resp.text) as page:
-        _extract(page, fields, final_url, result)
+    with parsed(text) as page:
+        _extract(page, set(fields), url, result)
     return result
 
 

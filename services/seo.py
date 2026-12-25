@@ -20,6 +20,9 @@ from urllib.parse import urlparse
 
 from .fetch import fetch
 from .page import Page, parsed
+from .worker import in_worker
+
+_READER = "services.seo:read"
 
 _HEADERS = {
     "User-Agent": (
@@ -50,23 +53,29 @@ async def audit(url: str) -> dict[str, Any]:
         Refused: the URL or the page cannot be used
         Unavailable: the site did not deliver the page
     """
-    issues: list[dict] = []
-
     # Fetch with timing
     t0 = time.monotonic()
     resp = await fetch(url, _HEADERS)
     response_ms = int((time.monotonic() - t0) * 1000)
-    content_size_bytes = len(resp.content)
-    final_url = str(resp.url)
+    return await in_worker(
+        _READER, resp, final_url=str(resp.url), status_code=resp.status_code,
+        content_type=resp.headers.get("content-type", ""), response_ms=response_ms,
+    )
 
-    if resp.status_code != 200:
+
+def read(
+    text: str, content_size_bytes: int, final_url: str, status_code: int, content_type: str, response_ms: int
+) -> dict[str, Any]:
+    """The answer to audit. Runs in the worker."""
+    issues: list[dict] = []
+
+    if status_code != 200:
         issues.append({
             "severity": "critical",
             "code": "bad_status",
-            "message": f"HTTP {resp.status_code} — page not accessible",
+            "message": f"HTTP {status_code} — page not accessible",
         })
 
-    content_type = resp.headers.get("content-type", "")
     if "text/html" not in content_type:
         return {
             "url": final_url,
@@ -76,7 +85,7 @@ async def audit(url: str) -> dict[str, Any]:
             "metadata": {},
         }
 
-    with parsed(resp.text) as page:
+    with parsed(text) as page:
         return _report(page, issues, final_url, response_ms, content_size_bytes)
 
 
