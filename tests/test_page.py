@@ -44,6 +44,12 @@ class HostilePages(unittest.TestCase):
                     self.assertLess(result["peak_mb"], self.MOST_MB)
                     self.assertLess(result["seconds"], self.MOST_SECONDS)
 
+    def test_white_space_that_is_stripped_is_charged_too(self):
+        with parsed("<h1>" + " " * 1_000 + "a") as read:
+            before = read.left
+            self.assertEqual(read.text(read.soup.h1), "a")
+            self.assertGreaterEqual(before - read.left, 1_001)
+
     def test_the_caller_is_told_why(self):
         with self.assertRaises(errors.Refused) as caught, parsed("<b>" * 1_000_000):
             pass
@@ -88,6 +94,12 @@ class OrdinaryPages(unittest.TestCase):
         with parsed(html) as read:
             headings = [read.text(h) for h in read.soup.find_all("h3")]
         self.assertEqual((len(headings), headings[-1]), (15_000, "Item 14999"))
+
+    def test_many_links_under_a_long_address_are_within_the_limits(self):
+        address = "https://a.example/?q=" + "x" * 2_000
+        with parsed("<a href=https://b.example/1>x</a>" * 20_000) as read:
+            links = [read.link(address, a["href"]) for a in read.soup.find_all("a")]
+        self.assertEqual((len(links), links[-1]), (20_000, "https://b.example/1"))
 
     def test_a_tag_is_measured_as_html_parser_reads_it(self):
         """A tag that looks shorter to the check than to html.parser would get past it."""

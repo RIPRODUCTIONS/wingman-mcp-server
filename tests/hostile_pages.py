@@ -57,7 +57,10 @@ PAGES = {
     # white space, looked through again for every heading around it
     "spaces in nested headings": lambda: fill(" ", "<h1>" * 1_900),
     "wide spaces in nested headings": lambda: "<h1>" * 1_900 + "\u2003" * (SIZE // 3 - 3_000),
+    # a codec for host names, whose time grows with the square of the length
+    "punycode": lambda: "a" * (SIZE // 2) + "-" + "9a" * (SIZE // 4 - 1),
 }
+CHARSETS = {"punycode": "punycode"}
 ADDRESSES = {  # where the page is redirected to first
     "a long page address": "/" + "p" * 60_000 + "/",
     "a page address of slashes": "/a" + "/" * 60_000 + "x",
@@ -76,7 +79,8 @@ def measure(name, service):
     def page(request):
         if name in ADDRESSES and request.url.path == "/":
             return httpx.Response(302, headers={"location": ADDRESSES[name]}, request=request)
-        return httpx.Response(200, headers={"content-type": "text/html", "content-encoding": "gzip"},
+        return httpx.Response(200, headers={"content-type": f"text/html; charset={CHARSETS.get(name, 'utf-8')}",
+                                            "content-encoding": "gzip"},
                               stream=httpx.ByteStream(body), request=request)
 
     def give_up(*_):

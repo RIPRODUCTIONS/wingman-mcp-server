@@ -1,5 +1,6 @@
 """Fetches the page a caller named, for scrape and seo-audit: public hosts only, bounded in size and time."""
 import asyncio
+import codecs
 import zlib
 from urllib.parse import urljoin, urlparse
 
@@ -30,6 +31,14 @@ def _decompress(data: bytes, encoding: str) -> bytes:
             return zlib.decompressobj(-zlib.MAX_WBITS).decompress(data, MAX_BYTES + 1)  # bare deflate
     except zlib.error as e:
         raise Unavailable("site_failed", f"The {encoding} body cannot be read: {e}") from e
+
+
+def _for_host_names(charset: str | None) -> bool:
+    """Whether a site named a codec that is not for pages: punycode takes a minute for 2 MB, idna reads none."""
+    try:
+        return charset is not None and codecs.lookup(charset).name in ("punycode", "idna")
+    except LookupError:  # httpx reads an unknown charset as UTF-8
+        return False
 
 
 class _BoundedTransport(PublicOnlyTransport):
@@ -78,7 +87,10 @@ async def fetch(url: str, headers: dict[str, str]) -> httpx.Response:
             headers={**headers, "Accept-Encoding": "gzip, deflate"},  # what _decompress reads
             transport=_BoundedTransport(),
         ) as client:
-            return await client.get(url)
+            resp = await client.get(url)
+        if _for_host_names(resp.charset_encoding):
+            resp.encoding = "utf-8"
+        return resp
     except (Refused, Unavailable):
         raise
     except httpx.InvalidURL as e:
