@@ -34,6 +34,7 @@ from . import db
 from .payments import PAID_ROUTES, PaymentGate, network_id, paid_path, record
 from .wallet import load_address
 from .services import image_gen, llm as llm_service, scraper, seo, content as content_service
+from .services.errors import public_message
 
 logging.basicConfig(
     level=logging.INFO,
@@ -217,6 +218,21 @@ async def stats():
 # Paid endpoints
 # ---------------------------------------------------------------------------
 
+def failed(
+    request: Request, service: str, status: int, t0: float, exc: Exception, upstream: str | None = None
+) -> JSONResponse:
+    """The answer to a call that did not work: the detail goes to the log, a fixed sentence to the caller."""
+    record(request, service, status, int((time.monotonic() - t0) * 1000), str(exc))
+    if status == 400:
+        log.info("%s refused: %r", service, exc)
+    else:
+        log.error("%s failed with %s", service, status, exc_info=exc)
+    body = {"error": public_message(exc, status)}
+    if upstream:
+        body["service"] = upstream
+    return JSONResponse(body, status_code=status)
+
+
 @app.post("/api/generate-image")
 async def api_generate_image(body: ImageGenRequest, request: Request):
     t0 = time.monotonic()
@@ -229,14 +245,9 @@ async def api_generate_image(body: ImageGenRequest, request: Request):
             steps=body.steps,
         )
     except RuntimeError as e:
-        ms = int((time.monotonic() - t0) * 1000)
-        record(request, "image_gen", 503, ms, str(e))
-        return JSONResponse({"error": str(e), "service": "ComfyUI"}, status_code=503)
+        return failed(request, "image_gen", 503, t0, e, upstream="ComfyUI")
     except Exception as e:
-        ms = int((time.monotonic() - t0) * 1000)
-        record(request, "image_gen", 500, ms, str(e))
-        log.exception("image_gen unexpected error")
-        return JSONResponse({"error": "Internal error"}, status_code=500)
+        return failed(request, "image_gen", 500, t0, e)
 
     ms = int((time.monotonic() - t0) * 1000)
     record(request, "image_gen", 200, ms)
@@ -263,14 +274,9 @@ async def api_chat(body: ChatRequest, request: Request):
             max_tokens=body.max_tokens,
         )
     except RuntimeError as e:
-        ms = int((time.monotonic() - t0) * 1000)
-        record(request, "chat", 503, ms, str(e))
-        return JSONResponse({"error": str(e), "service": "Ollama/LiteLLM"}, status_code=503)
+        return failed(request, "chat", 503, t0, e, upstream="Ollama/LiteLLM")
     except Exception as e:
-        ms = int((time.monotonic() - t0) * 1000)
-        record(request, "chat", 500, ms, str(e))
-        log.exception("chat unexpected error")
-        return JSONResponse({"error": "Internal error"}, status_code=500)
+        return failed(request, "chat", 500, t0, e)
 
     ms = int((time.monotonic() - t0) * 1000)
     record(request, "chat", 200, ms)
@@ -288,18 +294,11 @@ async def api_scrape(body: ScrapeRequest, request: Request):
             extract_fields=body.extract_fields,
         )
     except ValueError as e:
-        ms = int((time.monotonic() - t0) * 1000)
-        record(request, "scrape", 400, ms, str(e))
-        return JSONResponse({"error": str(e)}, status_code=400)
+        return failed(request, "scrape", 400, t0, e)
     except RuntimeError as e:
-        ms = int((time.monotonic() - t0) * 1000)
-        record(request, "scrape", 503, ms, str(e))
-        return JSONResponse({"error": str(e)}, status_code=503)
+        return failed(request, "scrape", 503, t0, e)
     except Exception as e:
-        ms = int((time.monotonic() - t0) * 1000)
-        record(request, "scrape", 500, ms, str(e))
-        log.exception("scrape unexpected error")
-        return JSONResponse({"error": "Internal error"}, status_code=500)
+        return failed(request, "scrape", 500, t0, e)
 
     ms = int((time.monotonic() - t0) * 1000)
     record(request, "scrape", 200, ms)
@@ -314,18 +313,11 @@ async def api_seo_audit(body: SEOAuditRequest, request: Request):
     try:
         result = await seo.audit(url=body.url)
     except ValueError as e:
-        ms = int((time.monotonic() - t0) * 1000)
-        record(request, "seo_audit", 400, ms, str(e))
-        return JSONResponse({"error": str(e)}, status_code=400)
+        return failed(request, "seo_audit", 400, t0, e)
     except RuntimeError as e:
-        ms = int((time.monotonic() - t0) * 1000)
-        record(request, "seo_audit", 503, ms, str(e))
-        return JSONResponse({"error": str(e)}, status_code=503)
+        return failed(request, "seo_audit", 503, t0, e)
     except Exception as e:
-        ms = int((time.monotonic() - t0) * 1000)
-        record(request, "seo_audit", 500, ms, str(e))
-        log.exception("seo_audit unexpected error")
-        return JSONResponse({"error": "Internal error"}, status_code=500)
+        return failed(request, "seo_audit", 500, t0, e)
 
     ms = int((time.monotonic() - t0) * 1000)
     record(request, "seo_audit", 200, ms)
@@ -345,18 +337,11 @@ async def api_generate_content(body: ContentRequest, request: Request):
             extra_instructions=body.extra_instructions,
         )
     except ValueError as e:
-        ms = int((time.monotonic() - t0) * 1000)
-        record(request, "content_gen", 400, ms, str(e))
-        return JSONResponse({"error": str(e)}, status_code=400)
+        return failed(request, "content_gen", 400, t0, e)
     except RuntimeError as e:
-        ms = int((time.monotonic() - t0) * 1000)
-        record(request, "content_gen", 503, ms, str(e))
-        return JSONResponse({"error": str(e), "service": "Ollama/LiteLLM"}, status_code=503)
+        return failed(request, "content_gen", 503, t0, e, upstream="Ollama/LiteLLM")
     except Exception as e:
-        ms = int((time.monotonic() - t0) * 1000)
-        record(request, "content_gen", 500, ms, str(e))
-        log.exception("content_gen unexpected error")
-        return JSONResponse({"error": "Internal error"}, status_code=500)
+        return failed(request, "content_gen", 500, t0, e)
 
     ms = int((time.monotonic() - t0) * 1000)
     record(request, "content_gen", 200, ms)

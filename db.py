@@ -4,12 +4,15 @@ SQLite logging for requests and revenue.
 Schema:
   requests(id, ts, service, status_code, payer, amount_usd, duration_ms, error)
 """
+import logging
 import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
 from . import config
+
+log = logging.getLogger("mcp_server.db")
 
 
 def _connect() -> sqlite3.Connection:
@@ -55,7 +58,8 @@ def log_request(
             )
             conn.commit()
     except Exception:
-        pass  # logging must never crash the request path
+        # Never crash the request path, but a lost row may be a lost record of a payment.
+        log.exception("request not recorded: %s %s payer=%s amount_usd=%s", service, status_code, payer, amount_usd)
 
 
 def get_stats() -> dict:

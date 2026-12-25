@@ -1,0 +1,95 @@
+"""What scrape and seo-audit read from a page, and how much of it they are willing to read."""
+
+import asyncio
+import gzip
+import unittest
+from unittest import mock
+
+import httpx
+
+from services import scraper, seo
+from test_ssrf import FakeNet
+
+FETCHERS = {"scrape": scraper.scrape, "seo-audit": seo.audit}
+IP = "93.184.216.34"
+PAGE = """<html><head><title>T</title><script type="application/ld+json">{"a": 1}</script></head><body>
+<header><h1>Top</h1></header><nav><a href="/nav">nav</a></nav>
+<a href="http://[bad">broken</a><img src="http://[bad" alt="x"><img src="i.png" alt="y"><a href="next">next</a>
+</body></html>"""
+
+
+def _html(content, **headers):
+    return lambda request: httpx.Response(
+        200, headers={"content-type": "text/html", **headers}, content=content, request=request)
+
+
+def net(**pages):
+    return FakeNet(dns={host: [IP] for host in pages}, pages=pages)
+
+
+class Reading(unittest.IsolatedAsyncioTestCase):
+    async def test_one_malformed_link_does_not_fail_the_page(self):
+        with net(**{"a.example": _html(PAGE.encode())}):
+            page = await scraper.scrape("https://a.example/", ["links", "images"])
+            audit = await seo.audit("https://a.example/")
+        self.assertEqual([link["href"] for link in page["links"]], ["https://a.example/nav", "https://a.example/next"])
+        self.assertEqual([image["src"] for image in page["images"]], ["https://a.example/i.png"])
+        self.assertEqual(audit["metadata"]["internal_links_count"], 2)
+
+    async def test_asking_for_text_does_not_empty_the_other_fields(self):
+        fields = ["links", "headings", "structured_data"]
+        with net(**{"a.example": _html(PAGE.encode())}):
+            alone = await scraper.scrape("https://a.example/", fields)
+            with_text = await scraper.scrape("https://a.example/", [*fields, "text"])
+        self.assertEqual(alone["structured_data"], [{"a": 1}])
+        self.assertEqual({f: with_text[f] for f in fields}, {f: alone[f] for f in fields})
+        self.assertEqual(with_text["text"], "T broken next")  # control: text is still cleaned
+
+    async def test_links_belong_to_the_site_the_redirect_ended_on(self):
+        moved = lambda request: httpx.Response(  # noqa: E731
+            301, headers={"location": "https://www.a.example/shop/"}, request=request)
+        with net(**{"a.example": moved, "www.a.example": _html(PAGE.encode())}):
+            page = await scraper.scrape("https://a.example/", ["links"])
+            audit = await seo.audit("https://a.example/")
+        self.assertEqual(page["links"][1]["href"], "https://www.a.example/shop/next")
+        self.assertEqual(audit["metadata"]["internal_links_count"], 2)
+        self.assertEqual(audit["metadata"]["external_links_count"], 0)
+        self.assertNotIn("no_internal_links", [issue["code"] for issue in audit["issues"]])
+
+    async def test_a_compressed_page_in_another_charset_is_read(self):
+        body = gzip.compress("<html><head><title>caf\u00e9</title></head></html>".encode("latin-1"))
+        page = _html(body, **{"content-type": "text/html; charset=latin-1", "content-encoding": "gzip"})
+        with net(**{"a.example": page}):
+            self.assertEqual((await scraper.scrape("https://a.example/"))["title"], "caf\u00e9")
+
+
+class Limits(unittest.IsolatedAsyncioTestCase):
+    async def test_an_endless_page_is_cut_off(self):
+        for name, fetch in FETCHERS.items():
+            sent = 0
+
+            async def endless():
+                nonlocal sent
+                while sent < 40_000_000:  # so that a server without a limit fails here instead of hanging
+                    sent += 1_000_000
+                    yield b"x" * 1_000_000
+
+            with self.subTest(name), net(**{"a.example": _html(endless(), **{"content-type": "text/plain"})}):
+                with self.assertRaisesRegex(ValueError, "more than 5000000 bytes"):
+                    await fetch("https://a.example/")
+                self.assertLessEqual(sent, 6_000_000)
+
+    async def test_a_page_that_drips_is_given_up(self):
+        async def drip():
+            for _ in range(40):
+                await asyncio.sleep(0.05)
+                yield b"x"
+
+        for name, fetch in FETCHERS.items():
+            with self.subTest(name), net(**{"a.example": _html(drip())}):
+                with mock.patch("services.fetch.TOTAL_SECONDS", 0.2), self.assertRaisesRegex(RuntimeError, "timed out"):
+                    await fetch("https://a.example/")
+
+
+if __name__ == "__main__":
+    unittest.main()

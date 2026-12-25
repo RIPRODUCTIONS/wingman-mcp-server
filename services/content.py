@@ -7,6 +7,7 @@ Returns: dict with generated text and metadata.
 from typing import Any
 
 from . import llm as llm_service
+from .errors import Refused
 from .. import config
 
 # Content type → system prompt + length guidance
@@ -76,16 +77,17 @@ async def generate(
         {"content_type", "topic", "length", "text", "word_count", "model"}
 
     Raises:
-        ValueError: Unknown content_type or length
-        RuntimeError: LLM unavailable
+        Refused: Unknown content_type or length
+        Unavailable: LLM unavailable
     """
     if content_type not in _TYPE_CONFIG:
-        raise ValueError(
+        raise Refused(
+            "bad_content_type",
             f"Unknown content_type: {content_type!r}. "
             f"Valid types: {sorted(_TYPE_CONFIG.keys())}"
         )
     if length not in _VALID_LENGTHS:
-        raise ValueError(f"length must be one of: {_VALID_LENGTHS}")
+        raise Refused("bad_length", f"length must be one of: {_VALID_LENGTHS}")
 
     cfg = _TYPE_CONFIG[content_type]
     base_tokens = cfg["max_tokens_default"]

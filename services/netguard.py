@@ -34,6 +34,8 @@ import socket
 
 import httpx
 
+from .errors import Refused
+
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 
 # IANA has handed out only 2000::/3 as global unicast. Everything else (::/96, ::ffff:0:0:0/96,
@@ -48,7 +50,7 @@ _BLOCKED = tuple(
         "172.16.0.0/12", "192.0.0.0/24", "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15",
         "224.0.0.0/4", "240.0.0.0/4",
         "::/128", "::1/128", "100::/64", "2001::/32", "2001:20::/28", "2002::/16",
-        "fc00::/7", "fe80::/10", "ff00::/8",
+        "3fff::/20", "fc00::/7", "fe80::/10", "ff00::/8",
     )
 )
 
@@ -74,7 +76,7 @@ def is_blocked(ip) -> bool:
 
 
 async def _resolve_public(host: str, port: int) -> list[str]:
-    """Every address host resolves to, or ValueError if any of them is not public."""
+    """Every address host resolves to, or Refused if any of them is not public."""
     try:
         infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as e:
@@ -83,7 +85,7 @@ async def _resolve_public(host: str, port: int) -> list[str]:
     for *_, sockaddr in infos:
         address = sockaddr[0]
         if is_blocked(ipaddress.ip_address(address.split("%")[0])):
-            raise ValueError("Refusing to fetch a URL that resolves to a non-public address")
+            raise Refused("private_address", "Refusing to fetch a URL that resolves to a non-public address")
         if address not in addresses:
             addresses.append(address)
     return addresses
